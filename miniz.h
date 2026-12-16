@@ -223,12 +223,35 @@ void mz_zip_reader_end(mz_zip_archive* zip) {
     memset(zip, 0, sizeof(*zip));
 }
 
+static int mz_zip_path_eq_ci(const char* a, const char* b, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca == '\\') ca = '/';
+        if (cb == '\\') cb = '/';
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int mz_zip_reader_locate_file(mz_zip_archive* zip, const char* name, int* file_index) {
     size_t target_len = strlen(name);
 
     for (uint32_t i = 0; i < zip->total_entries; i++) {
         if (zip->entries[i].name_len == target_len &&
             memcmp(zip->entry_names[i], name, target_len) == 0) {
+            *file_index = (int)i;
+            return 1;
+        }
+    }
+
+    for (uint32_t i = 0; i < zip->total_entries; i++) {
+        if (zip->entries[i].name_len == target_len &&
+            mz_zip_path_eq_ci(zip->entry_names[i], name, target_len)) {
             *file_index = (int)i;
             return 1;
         }

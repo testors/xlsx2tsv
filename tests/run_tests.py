@@ -562,6 +562,197 @@ def test_zip_robustness(binary, tmp):
     run_tool(binary, [bomb_mismatch_path, "1", "--stdout", "--quiet"], expect_rc=1)
 
 
+def test_numeric_entities_and_ooxml_escapes(binary, tmp):
+    xlsx = os.path.join(tmp, "entities.xlsx")
+    make_xlsx(
+        xlsx,
+        [
+            (
+                "O&#39;Brien",
+                None,
+                '<worksheet><dimension ref="A1:D2"/><sheetData>'
+                '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c>'
+                '<c r="C1" t="s"><v>2</v></c><c r="D1" t="s"><v>3</v></c></row>'
+                '<row r="2">'
+                '<c r="A2" t="s"><v>4</v></c>'
+                '<c r="B2" t="s"><v>5</v></c>'
+                '<c r="C2" t="str"><f>x</f><v>dir&#10;tab&#x09;cr_x000D_end</v></c>'
+                '<c r="D2" t="inlineStr"><is><t>emoji&#x1F600;_x005F_x000D_&#0;&#xD800;</t></is></c>'
+                "</row></sheetData></worksheet>",
+            ),
+            (
+                "fast_ent",
+                None,
+                '<worksheet><dimension ref="A1:D2"/><sheetData>'
+                '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c>'
+                '<c r="C1" t="s"><v>2</v></c><c r="D1" t="s"><v>3</v></c></row>'
+                '<row r="2">'
+                '<c r="A2" t="s"><v>4</v></c>'
+                '<c r="B2" t="s"><v>5</v></c>'
+                '<c r="C2" t="str"><f>x</f><v>dir&#10;tab&#x09;cr_x000D_end</v></c>'
+                '<c r="D2" t="inlineStr"><is><t>emoji&#x1F600;_x005F_x000D_</t></is></c>'
+                "</row></sheetData></worksheet>",
+            ),
+        ],
+        shared_strings=(
+            '<sst count="6" uniqueCount="6">'
+            "<si><t>c1</t></si><si><t>c2</t></si><si><t>c3</t></si><si><t>c4</t></si>"
+            "<si><t>hi&#39;s&#10;&#54620;&#x09;end</t></si>"
+            "<si><t>win_x000D_\nlit_x005F_x000D_</t></si>"
+            "</sst>"
+        ),
+    )
+
+    meta = json.loads(run_tool(binary, [xlsx, "--list-sheets", "--json", "--quiet"]).stdout)
+    assert meta["sheets"][0]["sheet_name"] == "O'Brien", meta
+
+    # Generic TSV sanitizes decoded \n, \r, \t into spaces
+    tsv_lines = run_tool(binary, [xlsx, "1", "--sheet", "O'Brien", "--stdout", "--quiet"]).stdout.splitlines()
+    assert tsv_lines[1] == "hi's 한 end\twin  lit_x000D_\tdir tab cr end\temoji😀_x000D_&#0;&#xD800;", repr(tsv_lines[1])
+
+    # Generic JSONL preserves decoded \n, \r, \t properly
+    jrow = json.loads(run_tool(binary, [xlsx, "1", "--sheet", "O'Brien", "--jsonl", "--stdout", "--quiet"]).stdout.strip())
+    assert jrow == {
+        "c1": "hi's\n한\tend",
+        "c2": "win\r\nlit_x000D_",
+        "c3": "dir\ntab\tcr\rend",
+        "c4": "emoji😀_x000D_&#0;&#xD800;",
+    }, jrow
+
+    # Generic CSV preserves decoded \n, \r, \t with quoting (check raw bytes without universal-newline translation)
+    raw_csv = subprocess.run(
+        [binary, xlsx, "1", "--sheet", "O'Brien", "--csv", "--stdout", "--quiet"],
+        capture_output=True,
+        check=True,
+        timeout=15,
+    ).stdout.decode("utf-8")
+    csv_rows = list(csv.reader(io.StringIO(raw_csv, newline="")))
+    assert csv_rows[1] == [
+        "hi's\n한\tend",
+        "win\r\nlit_x000D_",
+        "dir\ntab\tcr\rend",
+        "emoji😀_x000D_&#0;&#xD800;",
+    ], csv_rows[1]
+
+    # game-db-fast decodes entities + _xHHHH_ and sanitizes decoded whitespace for TSV
+    fast_lines = run_tool(binary, [xlsx, "1", "--mode", "game-db-fast", "--sheet", "fast_ent", "--stdout", "--quiet"]).stdout.splitlines()
+    assert fast_lines[1] == "hi's 한 end\twin  lit_x000D_\tdir tab cr end\temoji😀_x000D_", repr(fast_lines[1])
+
+
+def test_omitted_cell_r_attributes(binary, tmp):
+    xlsx = os.path.join(tmp, "no_cell_r.xlsx")
+    make_xlsx(
+        xlsx,
+        [
+            (
+                "omitted_r",
+                None,
+                "<worksheet><sheetData>"
+                '<row><c t="s"><v>0</v></c><c t="s"><v>1</v></c><c r="D1" t="s"><v>2</v></c></row>'
+                '<row><c><v>10</v></c><c><v>20</v></c><c r="D2"><v>40</v></c></row>'
+                '<row r="4"><c><v>100</v></c><c><v>200</v></c><c><v>300</v></c><c><v>400</v></c></row>'
+                "</sheetData></worksheet>",
+            ),
+        ],
+        shared_strings="<sst><si><t>a</t></si><si><t>b</t></si><si><t>d</t></si></sst>",
+    )
+
+    gen_lines = run_tool(binary, [xlsx, "1", "--stdout", "--quiet"]).stdout.splitlines()
+    assert gen_lines == [
+        "a\tb\t\td",
+        "10\t20\t\t40",
+        "\t\t\t",
+        "100\t200\t300\t400",
+    ], repr(gen_lines)
+
+    fast_lines = run_tool(binary, [xlsx, "1", "--mode", "game-db-fast", "--stdout", "--quiet"]).stdout.splitlines()
+    assert fast_lines == [
+        "a\tb\td",
+        "10\t20\t40",
+        "100\t200\t400",
+    ], repr(fast_lines)
+
+
+def test_rels_paths_and_case_insensitive_zip(binary, tmp):
+    xlsx = os.path.join(tmp, "quirky_paths.xlsx")
+    with zipfile.ZipFile(xlsx, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId0" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="/xl/Workbook2.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr(
+            "xl/workbook2.xml",  # lowercase in ZIP, mixed case in _rels/.rels
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            "<sheets>"
+            '<sheet name="s1" sheetId="1" r:id="rId1"/>'
+            '<sheet name="s2" sheetId="2" r:id="rId2"/>'
+            '<sheet name="s3" sheetId="3" r:id="rId3"/>'
+            '<sheet name="s4" sheetId="4" r:id="rId4"/>'
+            "</sheets></workbook>",
+        )
+        zf.writestr(
+            "xl/_rels/Workbook2.xml.rels",
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/worksheets/sheet1.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="./worksheets/sheet2.xml"/>'
+            '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="../xl/worksheets/sheet3.xml"/>'
+            '<Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets\\sheet4.xml"/>'
+            '<Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="SharedStrings2.xml"/>'
+            '<Relationship Id="rId6" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="./Styles2.xml"/>'
+            "</Relationships>",
+        )
+        zf.writestr("xl/sharedstrings2.xml", "<sst><si><t>hello</t></si></sst>")
+        zf.writestr("xl/styles2.xml", '<styleSheet><cellXfs count="1"><xf numFmtId="14"/></cellXfs></styleSheet>')
+        zf.writestr("xl/worksheets/sheet1.xml", '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>')
+        zf.writestr("xl/worksheets/sheet2.xml", '<worksheet><sheetData><row r="1"><c r="A1" s="0"><v>45293</v></c></row></sheetData></worksheet>')
+        zf.writestr("xl/worksheets/sheet3.xml", '<worksheet><sheetData><row r="1"><c r="A1"><v>333</v></c></row></sheetData></worksheet>')
+        zf.writestr("xl/worksheets/sheet4.xml", '<worksheet><sheetData><row r="1"><c r="A1"><v>444</v></c></row></sheetData></worksheet>')
+
+    out_dir = os.path.join(tmp, "out_quirky")
+    os.makedirs(out_dir)
+    m = json.loads(
+        run_tool(binary, [xlsx, "1", "--formatted", "--output-dir", out_dir, "--manifest-stdout", "--quiet"]).stdout
+    )
+    assert m["processed_sheet_count"] == 4, m
+    assert open(os.path.join(out_dir, "s1.tsv")).read().strip() == "hello"
+    assert open(os.path.join(out_dir, "s2.tsv")).read().strip() == "2024-01-02"
+    assert open(os.path.join(out_dir, "s3.tsv")).read().strip() == "333"
+    assert open(os.path.join(out_dir, "s4.tsv")).read().strip() == "444"
+
+
+def test_case_insensitive_output_collision(binary, tmp):
+    xlsx = os.path.join(tmp, "ci_coll.xlsx")
+    make_xlsx(
+        xlsx,
+        [
+            ("Summary", None, '<worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>'),
+            ("summary", None, '<worksheet><sheetData><row r="1"><c r="A1"><v>2</v></c></row></sheetData></worksheet>'),
+        ],
+    )
+
+    out_ok = os.path.join(tmp, "ci_ok")
+    os.makedirs(out_ok)
+    m = json.loads(run_tool(binary, [xlsx, "1", "--output-dir", out_ok, "--manifest-stdout", "--quiet"]).stdout)
+    assert m["sheets"][0]["output_path"].endswith("Summary.tsv"), m
+    assert m["sheets"][1]["output_path"].endswith("summary__2.tsv"), m
+    assert any(w["code"] == "output-collision" for w in m["sheets"][1]["warnings"]), m
+    assert open(os.path.join(out_ok, "Summary.tsv")).read().strip() == "1"
+    assert open(os.path.join(out_ok, "summary__2.tsv")).read().strip() == "2"
+
+    out_fail = os.path.join(tmp, "ci_fail")
+    os.makedirs(out_fail)
+    run_tool(
+        binary,
+        [xlsx, "1", "--output-dir", out_fail, "--fail-on-output-collision", "--quiet"],
+        expect_rc=1,
+    )
+
+
 def main():
     binary = sys.argv[1] if len(sys.argv) > 1 else "./xlsx_to_tsv"
     if not os.path.exists(binary):
@@ -577,6 +768,10 @@ def main():
         test_merged_hidden_and_row_order,
         test_resource_guards,
         test_zip_robustness,
+        test_numeric_entities_and_ooxml_escapes,
+        test_omitted_cell_r_attributes,
+        test_rels_paths_and_case_insensitive_zip,
+        test_case_insensitive_output_collision,
     ]
 
     with tempfile.TemporaryDirectory(prefix="xlsx2tsv_test_") as tmp:

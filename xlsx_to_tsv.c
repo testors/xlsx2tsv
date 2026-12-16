@@ -189,6 +189,9 @@ typedef struct {
 } GlobalWarnings;
 
 int unescape_xml_entities(char* str);
+static int unescape_xml_entities_ex(char* str, bool* out_has_tsv_ws);
+static bool xml_has_ooxml_xescape(const char* xml_data, size_t xml_len);
+static int decode_ooxml_xstring_escapes(char* str, bool* out_has_tsv_ws);
 void escape_tsv_value(const char* input, char* output, int max_len);
 
 static void init_workbook(Workbook* wb) {
@@ -524,13 +527,16 @@ static int extract_first_tag_text(const char* start, const char* end,
     int out_pos = append_text_range(tag_end + 1, close_start, out, 0, max_len);
     out[out_pos] = '\0';
     if (memchr(out, '&', (size_t)out_pos)) {
-        unescape_xml_entities(out);
+        out_pos = unescape_xml_entities(out);
+    }
+    if (out_pos >= 7 && find_in_range(out, out + out_pos, "_x", 2)) {
+        decode_ooxml_xstring_escapes(out, NULL);
     }
     return 1;
 }
 
 static int extract_text_runs_ex(const char* start, const char* end, char* out, int max_len,
-                                int* out_len, bool* out_needs_tsv) {
+                                bool check_xesc, int* out_len, bool* out_needs_tsv) {
     const char* pos = start;
     int out_pos = 0;
     int found = 0;
@@ -606,8 +612,13 @@ static int extract_text_runs_ex(const char* start, const char* end, char* out, i
     }
 
     out[out_pos] = '\0';
-    if (found && has_amp) {
-        out_pos = unescape_xml_entities(out);
+    if (found) {
+        if (has_amp) {
+            out_pos = unescape_xml_entities_ex(out, &needs_tsv);
+        }
+        if ((check_xesc || has_amp) && out_pos >= 7 && find_in_range(out, out + out_pos, "_x", 2)) {
+            out_pos = decode_ooxml_xstring_escapes(out, &needs_tsv);
+        }
     }
 
     if (out_len) {
@@ -620,7 +631,7 @@ static int extract_text_runs_ex(const char* start, const char* end, char* out, i
 }
 
 static int extract_text_runs(const char* start, const char* end, char* out, int max_len) {
-    return extract_text_runs_ex(start, end, out, max_len, NULL, NULL);
+    return extract_text_runs_ex(start, end, out, max_len, true, NULL, NULL);
 }
 
 static int extract_inline_string_text(const char* start, const char* end, char* out, int max_len) {
@@ -1528,8 +1539,41 @@ static void reserve_shared_strings(SharedStrings* ss, int needed) {
     ss->items = realloc(ss->items, sizeof(SharedStringEntry) * (size_t)ss->capacity);
 }
 
-// XML 엔티티를 제자리에서 언이스케이프 - 최적화 버전 (언이스케이프 후 길이 반환)
-int unescape_xml_entities(char* str) {
+static inline int hex_digit_value(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static inline int encode_utf8_codepoint(uint32_t cp, char* out) {
+    if (cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        return 0;
+    }
+    if (cp <= 0x7F) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp <= 0x7FF) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp <= 0xFFFF) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+// XML 이름 엔티티 및 숫자 문자 참조(&#10;, &#x0A;, 유니코드 등)를 제자리에서 언이스케이프
+static int unescape_xml_entities_ex(char* str, bool* out_has_tsv_ws) {
     char* src = str;
     char* dst = str;
 
@@ -1572,6 +1616,52 @@ int unescape_xml_entities(char* str) {
                         *dst++ = *src++;
                     }
                     break;
+                case '#': {  // &#NNN; 또는 &#xHHH;
+                    const char* p = src + 2;
+                    uint32_t cp = 0;
+                    bool valid = false;
+                    int digits = 0;
+
+                    if (*p == 'x' || *p == 'X') {
+                        p++;
+                        while (*p && *p != ';' && digits < 8) {
+                            int d = hex_digit_value(*p);
+                            if (d < 0) {
+                                digits = 0;
+                                break;
+                            }
+                            cp = (cp << 4) | (uint32_t)d;
+                            p++;
+                            digits++;
+                        }
+                    } else {
+                        while (*p && *p != ';' && digits < 8) {
+                            if (*p < '0' || *p > '9') {
+                                digits = 0;
+                                break;
+                            }
+                            cp = cp * 10 + (uint32_t)(*p - '0');
+                            p++;
+                            digits++;
+                        }
+                    }
+
+                    if (digits > 0 && *p == ';') {
+                        int n = encode_utf8_codepoint(cp, dst);
+                        if (n > 0) {
+                            if (out_has_tsv_ws && (cp == '\t' || cp == '\n' || cp == '\r')) {
+                                *out_has_tsv_ws = true;
+                            }
+                            dst += n;
+                            src = (char*)(p + 1);
+                            valid = true;
+                        }
+                    }
+                    if (!valid) {
+                        *dst++ = *src++;
+                    }
+                    break;
+                }
                 default:
                     *dst++ = *src++;
                     break;
@@ -1580,6 +1670,82 @@ int unescape_xml_entities(char* str) {
             *dst++ = *src++;
         }
     }
+    *dst = '\0';
+    return (int)(dst - str);
+}
+
+int unescape_xml_entities(char* str) {
+    return unescape_xml_entities_ex(str, NULL);
+}
+
+static bool xml_has_rph_tag(const char* xml_data, size_t xml_len) {
+    if (xml_len < 4) {
+        return false;
+    }
+    const char* pos = xml_data + 2;
+    const char* limit = xml_data + xml_len - 1;
+    while (pos < limit) {
+        const char* hit = memchr(pos, 'P', (size_t)(limit - pos));
+        if (!hit) {
+            return false;
+        }
+        if (hit[-2] == '<' && hit[-1] == 'r' && hit[1] == 'h') {
+            return true;
+        }
+        pos = hit + 1;
+    }
+    return false;
+}
+
+static bool xml_has_ooxml_xescape(const char* xml_data, size_t xml_len) {
+    if (xml_len < 7) {
+        return false;
+    }
+    const char* pos = xml_data + 1;
+    const char* limit = xml_data + xml_len - 5;
+    while (pos < limit) {
+        const char* hit = memchr(pos, 'x', (size_t)(limit - pos));
+        if (!hit) {
+            return false;
+        }
+        if (hit[-1] == '_' && hit[5] == '_' &&
+            hex_digit_value(hit[1]) >= 0 && hex_digit_value(hit[2]) >= 0 &&
+            hex_digit_value(hit[3]) >= 0 && hex_digit_value(hit[4]) >= 0) {
+            return true;
+        }
+        pos = hit + 1;
+    }
+    return false;
+}
+
+// OOXML ST_Xstring 이스케이프(_x000D_, _x005F_ 등)를 제자리에서 디코딩
+static int decode_ooxml_xstring_escapes(char* str, bool* out_has_tsv_ws) {
+    char* src = str;
+    char* dst = str;
+
+    while (*src) {
+        if (src[0] == '_' && src[1] == 'x') {
+            int h0 = hex_digit_value(src[2]);
+            int h1 = h0 >= 0 ? hex_digit_value(src[3]) : -1;
+            int h2 = h1 >= 0 ? hex_digit_value(src[4]) : -1;
+            int h3 = h2 >= 0 ? hex_digit_value(src[5]) : -1;
+            if (h3 >= 0 && src[6] == '_') {
+                uint32_t cp = ((uint32_t)h0 << 12) | ((uint32_t)h1 << 8) |
+                              ((uint32_t)h2 << 4) | (uint32_t)h3;
+                int n = encode_utf8_codepoint(cp, dst);
+                if (n > 0) {
+                    if (out_has_tsv_ws && (cp == '\t' || cp == '\n' || cp == '\r')) {
+                        *out_has_tsv_ws = true;
+                    }
+                    dst += n;
+                    src += 7;
+                    continue;
+                }
+            }
+        }
+        *dst++ = *src++;
+    }
+
     *dst = '\0';
     return (int)(dst - str);
 }
@@ -1601,10 +1767,11 @@ static inline void add_shared_string_entry(SharedStrings* ss, const char* str, u
 }
 
 // 텍스트 내용을 추출하고 모든 태그를 건너뛰며 공유 문자열 XML을 제자리(in-place) 파싱
-void parse_shared_strings(char* xml_data, SharedStrings* ss) {
+void parse_shared_strings(char* xml_data, size_t xml_len, SharedStrings* ss) {
     const char* pos = xml_data;
     const char* sst_start = strstr(xml_data, "<sst");
-    bool has_rph = (strstr(xml_data, "<rPh") != NULL);
+    bool has_rph = xml_has_rph_tag(xml_data, xml_len);
+    bool file_has_xesc = xml_has_ooxml_xescape(xml_data, xml_len);
     char* dst = xml_data;
     char count_attr[32];
 
@@ -1692,7 +1859,10 @@ void parse_shared_strings(char* xml_data, SharedStrings* ss) {
 
         entry_start[len] = '\0';
         if (has_amp) {
-            len = unescape_xml_entities(entry_start);
+            len = unescape_xml_entities_ex(entry_start, &needs_tsv);
+        }
+        if ((file_has_xesc || has_amp) && len >= 7 && find_in_range(entry_start, entry_start + len, "_x", 2)) {
+            len = decode_ooxml_xstring_escapes(entry_start, &needs_tsv);
         }
 
         add_shared_string_entry(ss, entry_start, (uint32_t)len, needs_tsv);
@@ -1705,6 +1875,7 @@ void parse_shared_strings_generic(char* xml_data, size_t xml_len, SharedStrings*
     const char* xml_end = xml_data + xml_len;
     const char* pos = xml_data;
     const char* sst_start = find_next_start_tag_local(xml_data, xml_end, "sst");
+    bool file_has_xesc = xml_has_ooxml_xescape(xml_data, xml_len);
     char* dst = xml_data;
     char count_attr[32];
 
@@ -1747,7 +1918,8 @@ void parse_shared_strings_generic(char* xml_data, size_t xml_len, SharedStrings*
 
         int out_len = 0;
         bool needs_tsv = false;
-        extract_text_runs_ex(si_tag_end + 1, si_close, dst, MAX_CELL_VALUE, &out_len, &needs_tsv);
+        extract_text_runs_ex(si_tag_end + 1, si_close, dst, MAX_CELL_VALUE,
+                             file_has_xesc, &out_len, &needs_tsv);
         add_shared_string_entry(ss, dst, (uint32_t)out_len, needs_tsv);
         dst += out_len + 1;
         pos = si_close_end + 1;
@@ -1826,12 +1998,148 @@ void parse_workbook(const char* xml_data, Workbook* wb, bool export_all_sheets) 
     }
 }
 
-void resolve_sheet_filenames(const char* xml_data, Workbook* wb) {
-    const char* xml_end = xml_data + strlen(xml_data);
-    const char* pos = xml_data;
-    char id_attr[MAX_REL_ID];
+static void normalize_zip_path(const char* base_dir, const char* target,
+                               char* out, size_t max_len) {
+    char combined[MAX_SHEET_NAME * 2];
+    char* segments[64];
+    int seg_count = 0;
+
+    if (!target || max_len == 0) {
+        if (max_len > 0) out[0] = '\0';
+        return;
+    }
+
+    if (target[0] == '/' || target[0] == '\\') {
+        snprintf(combined, sizeof(combined), "%s", target + 1);
+    } else if (base_dir && base_dir[0] != '\0') {
+        size_t base_len = strlen(base_dir);
+        if (base_dir[base_len - 1] == '/' || base_dir[base_len - 1] == '\\') {
+            snprintf(combined, sizeof(combined), "%s%s", base_dir, target);
+        } else {
+            snprintf(combined, sizeof(combined), "%s/%s", base_dir, target);
+        }
+    } else {
+        snprintf(combined, sizeof(combined), "%s", target);
+    }
+
+    for (char* p = combined; *p; p++) {
+        if (*p == '\\') {
+            *p = '/';
+        }
+    }
+
+    char* p = combined;
+    while (*p) {
+        while (*p == '/') {
+            p++;
+        }
+        if (!*p) {
+            break;
+        }
+        char* seg_start = p;
+        while (*p && *p != '/') {
+            p++;
+        }
+        if (*p == '/') {
+            *p++ = '\0';
+        }
+
+        if (strcmp(seg_start, ".") == 0) {
+            continue;
+        }
+        if (strcmp(seg_start, "..") == 0) {
+            if (seg_count > 0) {
+                seg_count--;
+            }
+            continue;
+        }
+        if (seg_count < (int)(sizeof(segments) / sizeof(segments[0]))) {
+            segments[seg_count++] = seg_start;
+        }
+    }
+
+    size_t out_pos = 0;
+    for (int i = 0; i < seg_count; i++) {
+        size_t seg_len = strlen(segments[i]);
+        if (i > 0 && out_pos < max_len - 1) {
+            out[out_pos++] = '/';
+        }
+        size_t avail = max_len - 1 - out_pos;
+        if (seg_len > avail) {
+            seg_len = avail;
+        }
+        if (seg_len > 0) {
+            memcpy(out + out_pos, segments[i], seg_len);
+            out_pos += seg_len;
+        }
+    }
+    out[out_pos] = '\0';
+}
+
+static void resolve_zip_rel_target(mz_zip_archive* zip, const char* base_dir,
+                                   const char* target, char* out, size_t max_len) {
+    char alt[MAX_SHEET_NAME];
+    int dummy_idx = 0;
+
+    normalize_zip_path(base_dir, target, out, max_len);
+    if (!zip || mz_zip_reader_locate_file(zip, out, &dummy_idx)) {
+        return;
+    }
+
+    // Fallback 1: target already includes root prefix without leading '/' (e.g. "xl/worksheets/sheet1.xml")
+    if (base_dir && base_dir[0] != '\0' && target[0] != '/' && target[0] != '\\') {
+        normalize_zip_path("", target, alt, sizeof(alt));
+        if (mz_zip_reader_locate_file(zip, alt, &dummy_idx)) {
+            snprintf(out, max_len, "%s", alt);
+            return;
+        }
+    }
+
+    // Fallback 2: target has leading '/' missing base_dir prefix (e.g. "/worksheets/sheet1.xml")
+    if ((target[0] == '/' || target[0] == '\\') && base_dir && base_dir[0] != '\0') {
+        normalize_zip_path(base_dir, target + 1, alt, sizeof(alt));
+        if (mz_zip_reader_locate_file(zip, alt, &dummy_idx)) {
+            snprintf(out, max_len, "%s", alt);
+            return;
+        }
+    }
+}
+
+static inline bool str_ends_with(const char* str, const char* suffix) {
+    size_t str_len = strlen(str);
+    size_t suffix_len = strlen(suffix);
+    if (str_len < suffix_len) {
+        return false;
+    }
+    return memcmp(str + str_len - suffix_len, suffix, suffix_len) == 0;
+}
+
+static void resolve_root_workbook_path(mz_zip_archive* zip, char* workbook_path, size_t max_len) {
+    snprintf(workbook_path, max_len, "xl/workbook.xml");
+
+    int rels_index;
+    if (!mz_zip_reader_locate_file(zip, "_rels/.rels", &rels_index)) {
+        return;
+    }
+
+    size_t rels_size = mz_zip_reader_get_file_size(zip, rels_index);
+    if ((uint64_t)rels_size > MZ_ZIP_MAX_ENTRY_UNCOMP_SIZE) {
+        return;
+    }
+    char* rels_data = malloc(rels_size + 1);
+    if (!rels_data) {
+        return;
+    }
+    if (!mz_zip_reader_extract_to_mem(zip, rels_index, rels_data, rels_size)) {
+        free(rels_data);
+        return;
+    }
+    rels_data[rels_size] = '\0';
+
+    const char* xml_end = rels_data + rels_size;
+    const char* pos = rels_data;
     char target_attr[MAX_SHEET_NAME];
-    char type_attr[128];
+    char type_attr[256];
 
     while ((pos = find_next_start_tag_local(pos, xml_end, "Relationship")) != NULL) {
         const char* tag_end = find_tag_end_in_range(pos, xml_end);
@@ -1839,14 +2147,60 @@ void resolve_sheet_filenames(const char* xml_data, Workbook* wb) {
             break;
         }
 
-        if (find_attribute_in_range(pos, tag_end + 1, "Id=", 3, id_attr, sizeof(id_attr)) < 0 ||
-            find_attribute_in_range(pos, tag_end + 1, "Target=", 7, target_attr, sizeof(target_attr)) < 0 ||
+        if (find_attribute_in_range(pos, tag_end + 1, "Target=", 7, target_attr, sizeof(target_attr)) >= 0 &&
+            find_attribute_in_range(pos, tag_end + 1, "Type=", 5, type_attr, sizeof(type_attr)) >= 0 &&
+            str_ends_with(type_attr, "/officeDocument")) {
+            unescape_xml_entities(target_attr);
+            resolve_zip_rel_target(zip, "", target_attr, workbook_path, max_len);
+            break;
+        }
+
+        pos = tag_end + 1;
+    }
+
+    free(rels_data);
+}
+
+void resolve_workbook_rels(const char* xml_data, mz_zip_archive* zip, const char* workbook_dir,
+                           Workbook* wb, char* shared_strings_path, size_t ss_path_size,
+                           char* styles_path, size_t styles_path_size) {
+    const char* xml_end = xml_data + strlen(xml_data);
+    const char* pos = xml_data;
+    char id_attr[MAX_REL_ID];
+    char target_attr[MAX_SHEET_NAME];
+    char type_attr[256];
+
+    while ((pos = find_next_start_tag_local(pos, xml_end, "Relationship")) != NULL) {
+        const char* tag_end = find_tag_end_in_range(pos, xml_end);
+        if (!tag_end) {
+            break;
+        }
+
+        if (find_attribute_in_range(pos, tag_end + 1, "Target=", 7, target_attr, sizeof(target_attr)) < 0 ||
             find_attribute_in_range(pos, tag_end + 1, "Type=", 5, type_attr, sizeof(type_attr)) < 0) {
             pos = tag_end + 1;
             continue;
         }
+        unescape_xml_entities(target_attr);
 
-        if (!strstr(type_attr, "/worksheet")) {
+        if (shared_strings_path && str_ends_with(type_attr, "/sharedStrings")) {
+            resolve_zip_rel_target(zip, workbook_dir, target_attr, shared_strings_path, ss_path_size);
+            pos = tag_end + 1;
+            continue;
+        }
+
+        if (styles_path && str_ends_with(type_attr, "/styles")) {
+            resolve_zip_rel_target(zip, workbook_dir, target_attr, styles_path, styles_path_size);
+            pos = tag_end + 1;
+            continue;
+        }
+
+        if (!str_ends_with(type_attr, "/worksheet")) {
+            pos = tag_end + 1;
+            continue;
+        }
+
+        if (find_attribute_in_range(pos, tag_end + 1, "Id=", 3, id_attr, sizeof(id_attr)) < 0) {
             pos = tag_end + 1;
             continue;
         }
@@ -1855,16 +2209,7 @@ void resolve_sheet_filenames(const char* xml_data, Workbook* wb) {
             if (strcmp(wb->sheets[i].rel_id, id_attr) != 0) {
                 continue;
             }
-
-            if (strncmp(target_attr, "/xl/", 4) == 0) {
-                strncpy(wb->sheets[i].filename, target_attr + 1, MAX_SHEET_NAME - 1);
-                wb->sheets[i].filename[MAX_SHEET_NAME - 1] = '\0';
-            } else if (strncmp(target_attr, "xl/", 3) == 0) {
-                strncpy(wb->sheets[i].filename, target_attr, MAX_SHEET_NAME - 1);
-                wb->sheets[i].filename[MAX_SHEET_NAME - 1] = '\0';
-            } else {
-                snprintf(wb->sheets[i].filename, MAX_SHEET_NAME, "xl/%s", target_attr);
-            }
+            resolve_zip_rel_target(zip, workbook_dir, target_attr, wb->sheets[i].filename, MAX_SHEET_NAME);
             break;
         }
 
@@ -2175,20 +2520,26 @@ static int scan_generic_visible_max_col(const char* xml_data, size_t xml_len, in
 
         if (!row_hidden && row_close) {
             const char* cell_pos = row_tag_end + 1;
+            int inferred_col = -1;
             while ((cell_pos = find_next_start_tag_local(cell_pos, row_close, "c")) != NULL) {
                 const char* cell_tag_end = find_tag_end_in_range(cell_pos, row_close);
                 char r_attr[32];
-                int col;
+                int col = inferred_col + 1;
 
                 if (!cell_tag_end) {
                     break;
                 }
 
                 if (find_attribute_in_range(cell_pos, cell_tag_end + 1, "r=", 2, r_attr, sizeof(r_attr)) >= 0) {
-                    col = col_ref_to_num(r_attr);
-                    if (!is_hidden_column(hidden_columns, col) && col > max_visible_col) {
-                        max_visible_col = col;
+                    int parsed_col = col_ref_to_num(r_attr);
+                    if (parsed_col >= 0) {
+                        col = parsed_col;
                     }
+                }
+                inferred_col = col;
+
+                if (!is_hidden_column(hidden_columns, col) && col > max_visible_col) {
+                    max_visible_col = col;
                 }
 
                 // <c> cannot nest another <c>, so jump straight past the opening tag
@@ -2353,6 +2704,19 @@ void create_safe_filename(const char* sheet_name, const char* extension, char* s
     snprintf(safe_name, max_len, "%s.%s", base_name, extension);
 }
 
+static int ascii_strcasecmp(const char* a, const char* b) {
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) {
+            return (int)ca - (int)cb;
+        }
+    }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
 void create_unique_output_filename(const char* sheet_name, int sheet_index,
                                    char used_names[][MAX_OUTPUT_FILENAME], int used_count,
                                    const char* extension, char* output_filename, int max_len) {
@@ -2367,7 +2731,7 @@ void create_unique_output_filename(const char* sheet_name, int sheet_index,
 
     bool is_duplicate = false;
     for (int i = 0; i < used_count; i++) {
-        if (strcmp(used_names[i], output_filename) == 0) {
+        if (ascii_strcasecmp(used_names[i], output_filename) == 0) {
             is_duplicate = true;
             break;
         }
@@ -2382,7 +2746,7 @@ void create_unique_output_filename(const char* sheet_name, int sheet_index,
 
         is_duplicate = false;
         for (int i = 0; i < used_count; i++) {
-            if (strcmp(used_names[i], output_filename) == 0) {
+            if (ascii_strcasecmp(used_names[i], output_filename) == 0) {
                 is_duplicate = true;
                 break;
             }
@@ -2414,7 +2778,7 @@ static void join_output_path(const char* output_dir, const char* filename,
 
 static bool output_name_exists(char used_names[][MAX_OUTPUT_FILENAME], int used_count, const char* output_filename) {
     for (int i = 0; i < used_count; i++) {
-        if (strcmp(used_names[i], output_filename) == 0) {
+        if (ascii_strcasecmp(used_names[i], output_filename) == 0) {
             return true;
         }
     }
@@ -2648,17 +3012,52 @@ static void write_list_sheets_json(FILE* fp, const Workbook* workbook) {
     fputs("]}", fp);
 }
 
+static void advance_inferred_row_between(const char* prev_pos, const char* cell_pos,
+                                         int* inferred_row, int* inferred_col) {
+    const char* p = prev_pos;
+    char row_attr[32];
+
+    while (p < cell_pos && (p = find_in_range(p, cell_pos, "<row", 4)) != NULL) {
+        char next = (p + 4 < cell_pos) ? p[4] : '\0';
+        if (next != ' ' && next != '>' && next != '/' && next != '\t' && next != '\r' && next != '\n') {
+            p += 4;
+            continue;
+        }
+        const char* tag_end = find_tag_end_in_range(p, cell_pos);
+        if (!tag_end) {
+            break;
+        }
+        if (find_attribute_in_range(p, tag_end + 1, "r=", 2, row_attr, sizeof(row_attr)) >= 0) {
+            *inferred_row = atoi(row_attr) - 1;
+        } else {
+            (*inferred_row)++;
+        }
+        *inferred_col = -1;
+        p = tag_end + 1;
+    }
+}
+
 // 고성능 워크시트 파서
 void parse_worksheet(const char* xml_data, SharedStrings* ss, int start_row, Filter* output) {
     const char* pos = xml_data;
+    const char* prev_pos = xml_data;
     int last_row = -1;
     int last_col = -1;
+    int inferred_row = -1;
+    int inferred_col = -1;
 
     char r_attr[32];
     char t_attr[32];
     char cell_value[MAX_CELL_VALUE];
 
-    while (!filter_should_stop(output) && (pos = strstr(pos, "<c ")) != NULL) {
+    while (!filter_should_stop(output) && (pos = strstr(pos, "<c")) != NULL) {
+        char after_c = pos[2];
+        if (after_c != ' ' && after_c != '>' && after_c != '/' &&
+            after_c != '\t' && after_c != '\r' && after_c != '\n') {
+            pos += 2;
+            continue;
+        }
+
         const char* tag_close = strchr(pos, '>');
         const char* cell_content_end;
         const char* cell_end;
@@ -2684,14 +3083,19 @@ void parse_worksheet(const char* xml_data, SharedStrings* ss, int start_row, Fil
             cell_end = cell_content_end + 4;
         }
 
-        if (find_attribute_in_range(pos, tag_close + 1, "r=", 2, r_attr, sizeof(r_attr)) < 0) {
-            pos = cell_end;
-            continue;
-        }
-
-        if (!parse_cell_ref_parts(r_attr, &row, &col)) {
-            pos = cell_end;
-            continue;
+        if (find_attribute_in_range(pos, tag_close + 1, "r=", 2, r_attr, sizeof(r_attr)) >= 0 &&
+            parse_cell_ref_parts(r_attr, &row, &col)) {
+            inferred_row = row;
+            inferred_col = col;
+            prev_pos = cell_end;
+        } else {
+            advance_inferred_row_between(prev_pos, pos, &inferred_row, &inferred_col);
+            if (inferred_row < 0) {
+                inferred_row = 0;
+            }
+            row = inferred_row;
+            col = ++inferred_col;
+            prev_pos = cell_end;
         }
 
         if (row < start_row) {
@@ -2765,8 +3169,21 @@ void parse_worksheet(const char* xml_data, SharedStrings* ss, int start_row, Fil
 #endif
                     } else {
                         push_len = escape_tsv_value_range(value_start, value_end, cell_value, MAX_CELL_VALUE);
-                        if (memchr(cell_value, '&', (size_t)push_len)) {
-                            push_len = unescape_xml_entities(cell_value);
+                        if (has_t_attr && strcmp(t_attr, "n") != 0) {
+                            bool decoded_ws = false;
+                            if (memchr(cell_value, '&', (size_t)push_len)) {
+                                push_len = unescape_xml_entities_ex(cell_value, &decoded_ws);
+                            }
+                            if (push_len >= 7 && find_in_range(cell_value, cell_value + push_len, "_x", 2)) {
+                                push_len = decode_ooxml_xstring_escapes(cell_value, &decoded_ws);
+                            }
+                            if (decoded_ws) {
+                                for (int k = 0; k < push_len; k++) {
+                                    if (cell_value[k] == '\t' || cell_value[k] == '\n' || cell_value[k] == '\r') {
+                                        cell_value[k] = ' ';
+                                    }
+                                }
+                            }
                         }
 #ifdef DEBUG
                         printf("DEBUG: Cell %s [+%dtabs] : direct_value : '%s'\n",
@@ -2951,6 +3368,7 @@ void parse_worksheet_generic(const char* xml_data, size_t xml_len, SharedStrings
 
         if (!self_closing_row) {
             const char* cell_pos = row_content_start;
+            int inferred_col = -1;
 
             while ((cell_pos = find_next_start_tag_local(cell_pos, row_close, "c")) != NULL) {
                 const char* cell_tag_end = find_tag_end_in_range(cell_pos, row_close);
@@ -2961,7 +3379,7 @@ void parse_worksheet_generic(const char* xml_data, size_t xml_len, SharedStrings
                 char r_attr[32];
                 const char* val_ptr = "";
                 uint32_t val_len = 0;
-                int col;
+                int col = inferred_col + 1;
 
                 if (!cell_tag_end) {
                     break;
@@ -2975,12 +3393,13 @@ void parse_worksheet_generic(const char* xml_data, size_t xml_len, SharedStrings
                     continue;
                 }
 
-                if (find_attribute_in_range(cell_pos, cell_tag_end + 1, "r=", 2, r_attr, sizeof(r_attr)) < 0) {
-                    cell_pos = self_closing_cell ? cell_tag_end + 1 : cell_close + 1;
-                    continue;
+                if (find_attribute_in_range(cell_pos, cell_tag_end + 1, "r=", 2, r_attr, sizeof(r_attr)) >= 0) {
+                    int parsed_col = col_ref_to_num(r_attr);
+                    if (parsed_col >= 0) {
+                        col = parsed_col;
+                    }
                 }
-
-                col = col_ref_to_num(r_attr);
+                inferred_col = col;
                 extract_generic_cell_value(cell_pos, cell_tag_end, cell_content_start, cell_close,
                                            self_closing_cell, ss, styles, formatted_output,
                                            sanitize_tsv, cell_value, sizeof(cell_value),
@@ -3437,9 +3856,34 @@ int main(int argc, char* argv[]) {
     }
     zip_open = true;
 
+    char workbook_path[MAX_SHEET_NAME];
+    char workbook_dir[MAX_SHEET_NAME];
+    char workbook_rels_path[MAX_SHEET_NAME + 32];
+    char shared_strings_path[MAX_SHEET_NAME];
+    char styles_path[MAX_SHEET_NAME];
+
+    resolve_root_workbook_path(&zip, workbook_path, sizeof(workbook_path));
+
+    const char* last_slash = strrchr(workbook_path, '/');
+    if (last_slash) {
+        size_t dir_len = (size_t)(last_slash - workbook_path + 1);
+        if (dir_len >= sizeof(workbook_dir)) {
+            dir_len = sizeof(workbook_dir) - 1;
+        }
+        memcpy(workbook_dir, workbook_path, dir_len);
+        workbook_dir[dir_len] = '\0';
+        snprintf(workbook_rels_path, sizeof(workbook_rels_path), "%s_rels/%s.rels",
+                 workbook_dir, last_slash + 1);
+    } else {
+        workbook_dir[0] = '\0';
+        snprintf(workbook_rels_path, sizeof(workbook_rels_path), "_rels/%s.rels", workbook_path);
+    }
+    snprintf(shared_strings_path, sizeof(shared_strings_path), "%ssharedStrings.xml", workbook_dir);
+    snprintf(styles_path, sizeof(styles_path), "%sstyles.xml", workbook_dir);
+
     int workbook_index;
-    if (!mz_zip_reader_locate_file(&zip, "xl/workbook.xml", &workbook_index)) {
-        fprintf(stderr, "Error: Could not find workbook.xml in XLSX file\n");
+    if (!mz_zip_reader_locate_file(&zip, workbook_path, &workbook_index)) {
+        fprintf(stderr, "Error: Could not find %s in XLSX file\n", workbook_path);
         goto cleanup;
     }
 
@@ -3454,8 +3898,8 @@ int main(int argc, char* argv[]) {
     free(workbook_data);
 
     int workbook_rels_index;
-    if (!mz_zip_reader_locate_file(&zip, "xl/_rels/workbook.xml.rels", &workbook_rels_index)) {
-        fprintf(stderr, "Error: Could not find workbook.xml.rels in XLSX file\n");
+    if (!mz_zip_reader_locate_file(&zip, workbook_rels_path, &workbook_rels_index)) {
+        fprintf(stderr, "Error: Could not find %s in XLSX file\n", workbook_rels_path);
         goto cleanup;
     }
 
@@ -3465,7 +3909,9 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "Error: Could not extract workbook.xml.rels\n");
         goto cleanup;
     }
-    resolve_sheet_filenames(workbook_rels_data, &workbook);
+    resolve_workbook_rels(workbook_rels_data, &zip, workbook_dir, &workbook,
+                          shared_strings_path, sizeof(shared_strings_path),
+                          styles_path, sizeof(styles_path));
     free(workbook_rels_data);
 
     if (workbook.sheet_count == 0) {
@@ -3601,7 +4047,7 @@ int main(int argc, char* argv[]) {
     printf("Found %d sheet(s) to process\n\n", selected_sheets);
 
     int shared_strings_index;
-    if (mz_zip_reader_locate_file(&zip, "xl/sharedStrings.xml", &shared_strings_index)) {
+    if (mz_zip_reader_locate_file(&zip, shared_strings_path, &shared_strings_index)) {
         printf("Loading shared strings...\n");
         size_t shared_strings_size = 0;
         char* shared_strings_data = extract_zip_entry_string(&zip, shared_strings_index, &shared_strings_size);
@@ -3612,14 +4058,14 @@ int main(int argc, char* argv[]) {
         if (export_all_sheets) {
             parse_shared_strings_generic(shared_strings_data, shared_strings_size, &shared_strings);
         } else {
-            parse_shared_strings(shared_strings_data, &shared_strings);
+            parse_shared_strings(shared_strings_data, shared_strings_size, &shared_strings);
         }
         printf("Loaded %d shared strings\n\n", shared_strings.count);
     }
 
     if (formatted_output) {
         int styles_index;
-        if (mz_zip_reader_locate_file(&zip, "xl/styles.xml", &styles_index)) {
+        if (mz_zip_reader_locate_file(&zip, styles_path, &styles_index)) {
             char* styles_data = extract_zip_entry_string(&zip, styles_index, NULL);
             if (styles_data) {
                 parse_styles_xml(styles_data, &styles);

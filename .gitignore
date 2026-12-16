@@ -1,0 +1,13 @@
+# Build artifacts
+/xlsx_to_tsv
+*.dSYM/
+*.o
+
+# OS metadata
+.DS_Store
+
+# Local root sample inputs & generated exports
+/*.xlsx
+/*.tsv
+/*.csv
+/*.jsonl

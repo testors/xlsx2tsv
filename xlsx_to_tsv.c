@@ -34,11 +34,18 @@ typedef struct {
     char message[MAX_WARNING_MESSAGE];
 } SheetWarning;
 
-// 성능을 위한 공유 문자열 구조체
+// 성능을 위한 공유 문자열 구조체 (단일 버퍼 in-place 저장 + 길이/이스케이프 메타데이터 캐시)
 typedef struct {
-    char** strings;
+    const char* data;
+    uint32_t len;
+    bool needs_tsv_escape;
+} SharedStringEntry;
+
+typedef struct {
+    SharedStringEntry* items;
     int count;
     int capacity;
+    char* storage;
 } SharedStrings;
 
 // 시트 정보 구조체
@@ -122,7 +129,8 @@ typedef struct {
     int end_row;
     int start_col;
     int end_col;
-    char value[MAX_CELL_VALUE];
+    char* value;
+    uint32_t value_len;
     bool value_set;
 } MergeRegion;
 
@@ -130,17 +138,30 @@ typedef struct {
     MergeRegion* regions;
     int count;
     int capacity;
+    int* active_indices;
+    int active_count;
+    int active_capacity;
+    int next_region_idx;
+    int last_sweep_row;
+    int max_end_row_with_value;
+    bool sorted;
 } MergeRegions;
 
 typedef struct {
     int col;
-    char* value;
+    size_t offset;
+    uint32_t len;
 } RowCell;
 
 typedef struct {
     RowCell* cells;
     int count;
     int capacity;
+    char* text_buf;
+    size_t text_used;
+    size_t text_capacity;
+    int last_col;
+    bool sorted;
 } RowBuffer;
 
 typedef struct {
@@ -167,7 +188,7 @@ typedef struct {
     bool truncated;
 } GlobalWarnings;
 
-void unescape_xml_entities(char* str);
+int unescape_xml_entities(char* str);
 void escape_tsv_value(const char* input, char* output, int max_len);
 
 static void init_workbook(Workbook* wb) {
@@ -217,31 +238,28 @@ static void ensure_workbook_capacity(Workbook* wb, int needed) {
     wb->sheet_capacity = new_capacity;
 }
 
-// 빠른 XML 속성 찾기 - 제공된 버퍼에 쓰기
-// 추출된 값의 길이를 반환, 찾지 못하면 -1 반환
-static inline int find_attribute(const char* xml, const char* attr_name, int attr_len, char* out_buffer, int max_len) {
-    const char* pos = strstr(xml, attr_name);
-    if (!pos) return -1;
+static const char* find_tag_end(const char* tag_start) {
+    char quote = '\0';
 
-    pos += attr_len;
+    for (const char* pos = tag_start; *pos; pos++) {
+        if (quote) {
+            if (*pos == quote) {
+                quote = '\0';
+            }
+            continue;
+        }
 
-    // 공백 건너뛰기
-    while (*pos && (*pos == ' ' || *pos == '\t')) pos++;
+        if (*pos == '"' || *pos == '\'') {
+            quote = *pos;
+            continue;
+        }
 
-    // 여는 따옴표 찾기
-    if (*pos != '"') return -1;
-    pos++; // 여는 따옴표 건너뛰기
+        if (*pos == '>') {
+            return pos;
+        }
+    }
 
-    // 닫는 따옴표 찾기
-    const char* end = strchr(pos, '"');
-    if (!end) return -1;
-
-    int len = end - pos;
-    if (len >= max_len) len = max_len - 1;
-
-    memcpy(out_buffer, pos, len);
-    out_buffer[len] = '\0';
-    return len;
+    return NULL;
 }
 
 static const char* find_in_range(const char* start, const char* end,
@@ -278,47 +296,94 @@ static const char* find_in_range(const char* start, const char* end,
 static inline int find_attribute_in_range(const char* start, const char* end,
                                           const char* attr_name, int attr_len,
                                           char* out_buffer, int max_len) {
-    const char* pos = find_in_range(start, end, attr_name, (size_t)attr_len);
-    if (!pos) return -1;
+    const char* pos = start;
+    int expected_name_len;
 
-    pos += attr_len;
+    if (!start || !end || start >= end || attr_len <= 0 || max_len <= 0) {
+        return -1;
+    }
 
-    while (pos < end && (*pos == ' ' || *pos == '\t')) pos++;
+    expected_name_len = (attr_name[attr_len - 1] == '=') ? (attr_len - 1) : attr_len;
 
-    if (pos >= end || *pos != '"') return -1;
-    pos++;
+    if (*pos == '<') {
+        pos++;
+        while (pos < end &&
+               *pos != ' ' && *pos != '\t' && *pos != '\r' && *pos != '\n' &&
+               *pos != '>' && *pos != '/') {
+            pos++;
+        }
+    }
 
-    const char* attr_end = memchr(pos, '"', (size_t)(end - pos));
-    if (!attr_end) return -1;
+    while (pos < end) {
+        while (pos < end && (*pos == ' ' || *pos == '\t' || *pos == '\r' || *pos == '\n')) {
+            pos++;
+        }
 
-    int len = (int)(attr_end - pos);
-    if (len >= max_len) len = max_len - 1;
+        if (pos >= end || *pos == '>' || *pos == '/') {
+            return -1;
+        }
 
-    memcpy(out_buffer, pos, (size_t)len);
-    out_buffer[len] = '\0';
-    return len;
+        const char* name_start = pos;
+        while (pos < end &&
+               *pos != '=' && *pos != ' ' && *pos != '\t' && *pos != '\r' && *pos != '\n' &&
+               *pos != '>' && *pos != '/') {
+            pos++;
+        }
+        const char* name_end = pos;
+
+        while (pos < end && (*pos == ' ' || *pos == '\t' || *pos == '\r' || *pos == '\n')) {
+            pos++;
+        }
+
+        if (pos >= end || *pos != '=') {
+            if (pos == name_start) {
+                pos++;
+            }
+            continue;
+        }
+        pos++;
+
+        while (pos < end && (*pos == ' ' || *pos == '\t' || *pos == '\r' || *pos == '\n')) {
+            pos++;
+        }
+
+        if (pos >= end || (*pos != '"' && *pos != '\'')) {
+            continue;
+        }
+
+        char quote = *pos++;
+        const char* val_start = pos;
+        while (pos < end && *pos != quote) {
+            pos++;
+        }
+        if (pos >= end) {
+            return -1;
+        }
+        const char* val_end = pos;
+
+        if ((int)(name_end - name_start) == expected_name_len &&
+            memcmp(name_start, attr_name, (size_t)expected_name_len) == 0) {
+            int len = (int)(val_end - val_start);
+            if (len >= max_len) {
+                len = max_len - 1;
+            }
+            memcpy(out_buffer, val_start, (size_t)len);
+            out_buffer[len] = '\0';
+            return len;
+        }
+
+        pos = val_end + 1;
+    }
+
+    return -1;
 }
 
-// 일반적인 속성을 위한 헬퍼 매크로
-#define FIND_ATTR_NAME(xml, buf, sz) find_attribute(xml, "name=", 5, buf, sz)
-#define FIND_ATTR_SHEET_ID(xml, buf, sz) find_attribute(xml, "sheetId=", 8, buf, sz)
-#define FIND_ATTR_REL_ID(xml, buf, sz) find_attribute(xml, "r:id=", 5, buf, sz)
-#define FIND_ATTR_R(xml, buf, sz) find_attribute(xml, "r=", 2, buf, sz)
-#define FIND_ATTR_S(xml, buf, sz) find_attribute(xml, "s=", 2, buf, sz)
-#define FIND_ATTR_T(xml, buf, sz) find_attribute(xml, "t=", 2, buf, sz)
-#define FIND_ATTR_ID(xml, buf, sz) find_attribute(xml, "Id=", 3, buf, sz)
-#define FIND_ATTR_TARGET(xml, buf, sz) find_attribute(xml, "Target=", 7, buf, sz)
-#define FIND_ATTR_TYPE(xml, buf, sz) find_attribute(xml, "Type=", 5, buf, sz)
-#define FIND_ATTR_NUMFMT_ID(xml, buf, sz) find_attribute(xml, "numFmtId=", 9, buf, sz)
-#define FIND_ATTR_FORMAT_CODE(xml, buf, sz) find_attribute(xml, "formatCode=", 11, buf, sz)
-#define FIND_ATTR_MIN(xml, buf, sz) find_attribute(xml, "min=", 4, buf, sz)
-#define FIND_ATTR_MAX(xml, buf, sz) find_attribute(xml, "max=", 4, buf, sz)
-#define FIND_ATTR_HIDDEN(xml, buf, sz) find_attribute(xml, "hidden=", 7, buf, sz)
-#define FIND_ATTR_REF(xml, buf, sz) find_attribute(xml, "ref=", 4, buf, sz)
-#define FIND_ATTR_STATE(xml, buf, sz) find_attribute(xml, "state=", 6, buf, sz)
-
 static inline bool is_xml_name_char(char c) {
-    return isalnum((unsigned char)c) || c == '_' || c == ':' || c == '-' || c == '.';
+    unsigned char uc = (unsigned char)c;
+    return (uc >= 'a' && uc <= 'z') ||
+           (uc >= 'A' && uc <= 'Z') ||
+           (uc >= '0' && uc <= '9') ||
+           uc == '_' || uc == ':' || uc == '-' || uc == '.';
 }
 
 static const char* find_tag_end_in_range(const char* tag_start, const char* end) {
@@ -345,7 +410,8 @@ static const char* find_tag_end_in_range(const char* tag_start, const char* end)
     return NULL;
 }
 
-static bool tag_has_local_name(const char* tag_start, const char* name, bool closing) {
+static inline bool tag_has_local_name_len(const char* tag_start, const char* name,
+                                          size_t expected_len, bool closing) {
     const char* pos = tag_start + 1;
     if (closing) {
         if (*pos != '/') {
@@ -360,40 +426,46 @@ static bool tag_has_local_name(const char* tag_start, const char* name, bool clo
         return false;
     }
 
+    // Fast path: non-prefixed tag name (99.9%+ of Excel XML)
+    if (memcmp(pos, name, expected_len) == 0 && !is_xml_name_char(pos[expected_len])) {
+        return true;
+    }
+
     const char* name_start = pos;
+    const char* local_name = name_start;
     while (is_xml_name_char(*pos)) {
+        if (*pos == ':') {
+            local_name = pos + 1;
+        }
         pos++;
     }
 
-    if (pos == name_start) {
+    if (local_name == name_start) {
         return false;
     }
 
-    const char* local_name = name_start;
-    for (const char* p = name_start; p < pos; p++) {
-        if (*p == ':') {
-            local_name = p + 1;
-        }
-    }
-
     size_t local_len = (size_t)(pos - local_name);
-    size_t expected_len = strlen(name);
     if (local_len != expected_len) {
         return false;
     }
 
-    return strncmp(local_name, name, expected_len) == 0;
+    return memcmp(local_name, name, expected_len) == 0;
+}
+
+static inline bool tag_has_local_name(const char* tag_start, const char* name, bool closing) {
+    return tag_has_local_name_len(tag_start, name, strlen(name), closing);
 }
 
 static const char* find_next_tag_local(const char* pos, const char* end,
                                        const char* name, bool closing) {
+    size_t name_len = strlen(name);
     while (pos < end) {
         const char* tag_start = memchr(pos, '<', (size_t)(end - pos));
         if (!tag_start) {
             return NULL;
         }
 
-        if (tag_has_local_name(tag_start, name, closing)) {
+        if (tag_has_local_name_len(tag_start, name, name_len, closing)) {
             return tag_start;
         }
 
@@ -417,15 +489,6 @@ static bool is_self_closing_tag(const char* tag_start, const char* tag_end) {
         pos--;
     }
     return *pos == '/';
-}
-
-static void copy_tag_range(const char* start, const char* end, char* buffer, int max_len) {
-    size_t len = (size_t)(end - start + 1);
-    if (len >= (size_t)max_len) {
-        len = (size_t)max_len - 1;
-    }
-    memcpy(buffer, start, len);
-    buffer[len] = '\0';
 }
 
 static int append_text_range(const char* start, const char* end, char* out, int out_pos, int max_len) {
@@ -460,23 +523,60 @@ static int extract_first_tag_text(const char* start, const char* end,
 
     int out_pos = append_text_range(tag_end + 1, close_start, out, 0, max_len);
     out[out_pos] = '\0';
-    unescape_xml_entities(out);
+    if (memchr(out, '&', (size_t)out_pos)) {
+        unescape_xml_entities(out);
+    }
     return 1;
 }
 
-static int extract_text_runs(const char* start, const char* end, char* out, int max_len) {
+static int extract_text_runs_ex(const char* start, const char* end, char* out, int max_len,
+                                int* out_len, bool* out_needs_tsv) {
     const char* pos = start;
     int out_pos = 0;
     int found = 0;
+    bool has_amp = false;
+    bool needs_tsv = false;
     out[0] = '\0';
 
-    while ((pos = find_next_start_tag_local(pos, end, "t")) != NULL) {
-        const char* tag_end = find_tag_end_in_range(pos, end);
+    while (pos < end) {
+        const char* tag_start = memchr(pos, '<', (size_t)(end - pos));
+        if (!tag_start) {
+            break;
+        }
+
+        if (tag_has_local_name(tag_start, "rPh", false)) {
+            const char* rph_tag_end = find_tag_end_in_range(tag_start, end);
+            if (!rph_tag_end) {
+                break;
+            }
+            if (is_self_closing_tag(tag_start, rph_tag_end)) {
+                pos = rph_tag_end + 1;
+                continue;
+            }
+            const char* rph_close = find_next_end_tag_local(rph_tag_end + 1, end, "rPh");
+            if (!rph_close) {
+                break;
+            }
+            const char* rph_close_end = find_tag_end_in_range(rph_close, end);
+            if (!rph_close_end) {
+                break;
+            }
+            pos = rph_close_end + 1;
+            continue;
+        }
+
+        if (!tag_has_local_name(tag_start, "t", false)) {
+            pos = tag_start + 1;
+            continue;
+        }
+
+        const char* tag_end = find_tag_end_in_range(tag_start, end);
         if (!tag_end) {
             break;
         }
 
-        if (is_self_closing_tag(pos, tag_end)) {
+        if (is_self_closing_tag(tag_start, tag_end)) {
+            found = 1;
             pos = tag_end + 1;
             continue;
         }
@@ -486,7 +586,16 @@ static int extract_text_runs(const char* start, const char* end, char* out, int 
             break;
         }
 
-        out_pos = append_text_range(tag_end + 1, close_start, out, out_pos, max_len);
+        const char* src = tag_end + 1;
+        while (src < close_start && out_pos < max_len - 1) {
+            char c = *src++;
+            if (c == '&') {
+                has_amp = true;
+            } else if (c == '\t' || c == '\n' || c == '\r') {
+                needs_tsv = true;
+            }
+            out[out_pos++] = c;
+        }
         found = 1;
 
         const char* close_end = find_tag_end_in_range(close_start, end);
@@ -496,12 +605,22 @@ static int extract_text_runs(const char* start, const char* end, char* out, int 
         pos = close_end + 1;
     }
 
-    if (found) {
-        out[out_pos] = '\0';
-        unescape_xml_entities(out);
+    out[out_pos] = '\0';
+    if (found && has_amp) {
+        out_pos = unescape_xml_entities(out);
     }
 
+    if (out_len) {
+        *out_len = out_pos;
+    }
+    if (out_needs_tsv) {
+        *out_needs_tsv = needs_tsv;
+    }
     return found;
+}
+
+static int extract_text_runs(const char* start, const char* end, char* out, int max_len) {
+    return extract_text_runs_ex(start, end, out, max_len, NULL, NULL);
 }
 
 static int extract_inline_string_text(const char* start, const char* end, char* out, int max_len) {
@@ -602,10 +721,21 @@ static void init_merge_regions(MergeRegions* merge_regions) {
     merge_regions->regions = NULL;
     merge_regions->count = 0;
     merge_regions->capacity = 0;
+    merge_regions->active_indices = NULL;
+    merge_regions->active_count = 0;
+    merge_regions->active_capacity = 0;
+    merge_regions->next_region_idx = 0;
+    merge_regions->last_sweep_row = -1;
+    merge_regions->max_end_row_with_value = -1;
+    merge_regions->sorted = true;
 }
 
 static void free_merge_regions(MergeRegions* merge_regions) {
+    for (int i = 0; i < merge_regions->count; i++) {
+        free(merge_regions->regions[i].value);
+    }
     free(merge_regions->regions);
+    free(merge_regions->active_indices);
     init_merge_regions(merge_regions);
 }
 
@@ -618,7 +748,7 @@ static void add_merge_region(MergeRegions* merge_regions,
     if (merge_regions->count >= merge_regions->capacity) {
         merge_regions->capacity = merge_regions->capacity ? merge_regions->capacity * 2 : 8;
         merge_regions->regions = realloc(merge_regions->regions,
-                                         sizeof(MergeRegion) * merge_regions->capacity);
+                                         sizeof(MergeRegion) * (size_t)merge_regions->capacity);
     }
 
     MergeRegion* region = &merge_regions->regions[merge_regions->count++];
@@ -626,27 +756,58 @@ static void add_merge_region(MergeRegions* merge_regions,
     region->end_row = end_row;
     region->start_col = start_col;
     region->end_col = end_col;
-    region->value[0] = '\0';
+    region->value = NULL;
+    region->value_len = 0;
     region->value_set = false;
+    merge_regions->sorted = false;
+}
+
+static int compare_merge_regions(const void* left, const void* right) {
+    const MergeRegion* a = left;
+    const MergeRegion* b = right;
+    if (a->start_row != b->start_row) {
+        return a->start_row < b->start_row ? -1 : 1;
+    }
+    if (a->start_col != b->start_col) {
+        return a->start_col < b->start_col ? -1 : 1;
+    }
+    if (a->end_row != b->end_row) {
+        return a->end_row < b->end_row ? -1 : 1;
+    }
+    return a->end_col < b->end_col ? -1 : (a->end_col > b->end_col ? 1 : 0);
+}
+
+static void finalize_merge_regions(MergeRegions* merge_regions) {
+    if (merge_regions->count > 1) {
+        qsort(merge_regions->regions, (size_t)merge_regions->count, sizeof(MergeRegion), compare_merge_regions);
+    }
+    merge_regions->sorted = true;
+    merge_regions->next_region_idx = 0;
+    merge_regions->active_count = 0;
+    merge_regions->last_sweep_row = -1;
 }
 
 static void init_row_buffer(RowBuffer* row_buffer) {
     row_buffer->cells = NULL;
     row_buffer->count = 0;
     row_buffer->capacity = 0;
+    row_buffer->text_buf = NULL;
+    row_buffer->text_used = 0;
+    row_buffer->text_capacity = 0;
+    row_buffer->last_col = -1;
+    row_buffer->sorted = true;
 }
 
-static void clear_row_buffer(RowBuffer* row_buffer) {
-    for (int i = 0; i < row_buffer->count; i++) {
-        free(row_buffer->cells[i].value);
-        row_buffer->cells[i].value = NULL;
-    }
+static inline void clear_row_buffer(RowBuffer* row_buffer) {
     row_buffer->count = 0;
+    row_buffer->text_used = 0;
+    row_buffer->last_col = -1;
+    row_buffer->sorted = true;
 }
 
 static void free_row_buffer(RowBuffer* row_buffer) {
-    clear_row_buffer(row_buffer);
     free(row_buffer->cells);
+    free(row_buffer->text_buf);
     init_row_buffer(row_buffer);
 }
 
@@ -660,8 +821,28 @@ static void ensure_row_buffer_capacity(RowBuffer* row_buffer, int needed) {
         new_capacity *= 2;
     }
 
-    row_buffer->cells = realloc(row_buffer->cells, sizeof(RowCell) * new_capacity);
+    row_buffer->cells = realloc(row_buffer->cells, sizeof(RowCell) * (size_t)new_capacity);
     row_buffer->capacity = new_capacity;
+}
+
+static size_t append_row_text(RowBuffer* row_buffer, const char* value, uint32_t len) {
+    size_t needed = row_buffer->text_used + (size_t)len + 1;
+    if (needed > row_buffer->text_capacity) {
+        size_t new_capacity = row_buffer->text_capacity ? row_buffer->text_capacity * 2 : 4096;
+        while (new_capacity < needed) {
+            new_capacity *= 2;
+        }
+        row_buffer->text_buf = realloc(row_buffer->text_buf, new_capacity);
+        row_buffer->text_capacity = new_capacity;
+    }
+
+    size_t offset = row_buffer->text_used;
+    if (len > 0) {
+        memcpy(row_buffer->text_buf + offset, value, len);
+    }
+    row_buffer->text_buf[offset + len] = '\0';
+    row_buffer->text_used = needed;
+    return offset;
 }
 
 static int find_row_cell_index(const RowBuffer* row_buffer, int col) {
@@ -673,25 +854,40 @@ static int find_row_cell_index(const RowBuffer* row_buffer, int col) {
     return -1;
 }
 
-static void add_row_cell(RowBuffer* row_buffer, int col, const char* value) {
+static void add_row_cell(RowBuffer* row_buffer, int col, const char* value, uint32_t len) {
+    if (row_buffer->count == 0 || col > row_buffer->last_col) {
+        ensure_row_buffer_capacity(row_buffer, row_buffer->count + 1);
+        size_t offset = append_row_text(row_buffer, value, len);
+        row_buffer->cells[row_buffer->count].col = col;
+        row_buffer->cells[row_buffer->count].offset = offset;
+        row_buffer->cells[row_buffer->count].len = len;
+        row_buffer->count++;
+        row_buffer->last_col = col;
+        return;
+    }
+
     int existing_index = find_row_cell_index(row_buffer, col);
+    size_t offset = append_row_text(row_buffer, value, len);
     if (existing_index >= 0) {
-        free(row_buffer->cells[existing_index].value);
-        row_buffer->cells[existing_index].value = strdup(value);
+        row_buffer->cells[existing_index].offset = offset;
+        row_buffer->cells[existing_index].len = len;
         return;
     }
 
     ensure_row_buffer_capacity(row_buffer, row_buffer->count + 1);
     row_buffer->cells[row_buffer->count].col = col;
-    row_buffer->cells[row_buffer->count].value = strdup(value);
+    row_buffer->cells[row_buffer->count].offset = offset;
+    row_buffer->cells[row_buffer->count].len = len;
     row_buffer->count++;
+    row_buffer->sorted = false;
 }
 
-static void add_row_cell_if_missing(RowBuffer* row_buffer, int col, const char* value) {
-    if (find_row_cell_index(row_buffer, col) >= 0) {
+static void add_row_cell_if_missing(RowBuffer* row_buffer, int col, const char* value, uint32_t len) {
+    if (row_buffer->count > 0 && col <= row_buffer->last_col &&
+        find_row_cell_index(row_buffer, col) >= 0) {
         return;
     }
-    add_row_cell(row_buffer, col, value);
+    add_row_cell(row_buffer, col, value, len);
 }
 
 static int compare_row_cells(const void* left, const void* right) {
@@ -703,8 +899,9 @@ static int compare_row_cells(const void* left, const void* right) {
 }
 
 static void sort_row_buffer(RowBuffer* row_buffer) {
-    if (row_buffer->count > 1) {
-        qsort(row_buffer->cells, row_buffer->count, sizeof(RowCell), compare_row_cells);
+    if (!row_buffer->sorted && row_buffer->count > 1) {
+        qsort(row_buffer->cells, (size_t)row_buffer->count, sizeof(RowCell), compare_row_cells);
+        row_buffer->sorted = true;
     }
 }
 
@@ -739,13 +936,19 @@ static void add_xf_format(Styles* styles, CellFormat format) {
 }
 
 static bool workbook_uses_1904_date_system(const char* xml_data) {
-    const char* workbook_pr = strstr(xml_data, "<workbookPr");
+    const char* xml_end = xml_data + strlen(xml_data);
+    const char* workbook_pr = find_next_start_tag_local(xml_data, xml_end, "workbookPr");
     char date_attr[16];
     if (!workbook_pr) {
         return false;
     }
 
-    if (find_attribute(workbook_pr, "date1904=", 9, date_attr, sizeof(date_attr)) < 0) {
+    const char* tag_end = find_tag_end_in_range(workbook_pr, xml_end);
+    if (!tag_end) {
+        return false;
+    }
+
+    if (find_attribute_in_range(workbook_pr, tag_end + 1, "date1904=", 9, date_attr, sizeof(date_attr)) < 0) {
         return false;
     }
 
@@ -883,10 +1086,20 @@ static bool format_has_numeric_placeholders(const char* sanitized_code) {
 static CellFormat analyze_number_format(int num_fmt_id, const char* format_code) {
     CellFormat format = make_raw_cell_format();
     bool elapsed_time = false;
+    bool is_builtin_cjk_time = (num_fmt_id == 32 || num_fmt_id == 33);
+    bool is_builtin_cjk_date = (num_fmt_id >= 27 && num_fmt_id <= 31) ||
+                               (num_fmt_id >= 34 && num_fmt_id <= 36) ||
+                               (num_fmt_id >= 50 && num_fmt_id <= 58);
     char sanitized[256];
     int zero_width = 0;
 
     if (!format_code || format_code[0] == '\0') {
+        if (is_builtin_cjk_time) {
+            format.kind = FORMAT_KIND_TIME;
+            format.show_seconds = (num_fmt_id == 33);
+        } else if (is_builtin_cjk_date) {
+            format.kind = FORMAT_KIND_DATE;
+        }
         return format;
     }
 
@@ -909,9 +1122,7 @@ static CellFormat analyze_number_format(int num_fmt_id, const char* format_code)
         has_time = true;
     }
 
-    if (has_date || has_time || elapsed_time ||
-        (num_fmt_id >= 27 && num_fmt_id <= 36) ||
-        (num_fmt_id >= 50 && num_fmt_id <= 58)) {
+    if (has_date || has_time || elapsed_time || is_builtin_cjk_date || is_builtin_cjk_time) {
         if (elapsed_time) {
             format.kind = FORMAT_KIND_DURATION;
             format.show_seconds = has_second || num_fmt_id == 46;
@@ -924,9 +1135,9 @@ static CellFormat analyze_number_format(int num_fmt_id, const char* format_code)
             return format;
         }
 
-        if (has_time) {
+        if (has_time || is_builtin_cjk_time) {
             format.kind = FORMAT_KIND_TIME;
-            format.show_seconds = has_second;
+            format.show_seconds = has_second || num_fmt_id == 33;
             return format;
         }
 
@@ -973,7 +1184,6 @@ void parse_styles_xml(const char* xml_data, Styles* styles) {
     const char* xml_end = xml_data + strlen(xml_data);
     const char* numfmts_start = find_next_start_tag_local(xml_data, xml_end, "numFmts");
     const char* cellxfs_start = find_next_start_tag_local(xml_data, xml_end, "cellXfs");
-    char tag_buffer[512];
     char id_attr[32];
     char code_attr[256];
 
@@ -988,9 +1198,8 @@ void parse_styles_xml(const char* xml_data, Styles* styles) {
                 break;
             }
 
-            copy_tag_range(pos, tag_end, tag_buffer, sizeof(tag_buffer));
-            if (FIND_ATTR_NUMFMT_ID(tag_buffer, id_attr, sizeof(id_attr)) >= 0 &&
-                FIND_ATTR_FORMAT_CODE(tag_buffer, code_attr, sizeof(code_attr)) >= 0) {
+            if (find_attribute_in_range(pos, tag_end + 1, "numFmtId=", 9, id_attr, sizeof(id_attr)) >= 0 &&
+                find_attribute_in_range(pos, tag_end + 1, "formatCode=", 11, code_attr, sizeof(code_attr)) >= 0) {
                 unescape_xml_entities(code_attr);
                 add_custom_num_format(styles, atoi(id_attr), code_attr);
             }
@@ -1013,9 +1222,8 @@ void parse_styles_xml(const char* xml_data, Styles* styles) {
             break;
         }
 
-        copy_tag_range(pos, tag_end, tag_buffer, sizeof(tag_buffer));
         int num_fmt_id = 0;
-        if (FIND_ATTR_NUMFMT_ID(tag_buffer, id_attr, sizeof(id_attr)) >= 0) {
+        if (find_attribute_in_range(pos, tag_end + 1, "numFmtId=", 9, id_attr, sizeof(id_attr)) >= 0) {
             num_fmt_id = atoi(id_attr);
         }
 
@@ -1058,6 +1266,10 @@ static void civil_from_days(int64_t z, int* year, unsigned* month, unsigned* day
 static bool excel_serial_to_datetime(double serial, bool date_1904,
                                      int* year, int* month, int* day,
                                      int* hour, int* minute, int* second) {
+    if (!(serial >= -1e9 && serial <= 1e9)) {
+        return false;
+    }
+
     int64_t days = floor_double_to_i64(serial);
     double fractional = serial - (double)days;
 
@@ -1115,6 +1327,9 @@ static void append_thousands_separators(const char* input, char* output, int max
     for (int i = 0; i < int_len && out_pos < max_len - 1; i++) {
         if (i > 0 && ((int_len - i) % 3 == 0)) {
             output[out_pos++] = ',';
+            if (out_pos >= max_len - 1) {
+                break;
+            }
         }
         output[out_pos++] = digits[i];
     }
@@ -1169,6 +1384,11 @@ static void format_zero_padded_number(double value, int zero_width, char* output
 }
 
 static void format_duration_value(double serial, bool show_seconds, char* output, int max_len) {
+    if (!(serial >= 0.0 && serial <= 1e11)) {
+        snprintf(output, max_len, "%.10g", serial);
+        return;
+    }
+
     int64_t total_seconds = floor_double_to_i64(serial * 86400.0 + 0.5);
     if (total_seconds < 0) {
         snprintf(output, max_len, "%.10g", serial);
@@ -1213,7 +1433,9 @@ static bool format_numeric_value(double value, CellFormat format, bool date_1904
         case FORMAT_KIND_DATE:
         case FORMAT_KIND_TIME:
         case FORMAT_KIND_DATETIME:
-            excel_serial_to_datetime(value, date_1904, &year, &month, &day, &hour, &minute, &second);
+            if (!excel_serial_to_datetime(value, date_1904, &year, &month, &day, &hour, &minute, &second)) {
+                return false;
+            }
             if (format.kind == FORMAT_KIND_DATE) {
                 snprintf(output, max_len, "%04d-%02d-%02d", year, month, day);
             } else if (format.kind == FORMAT_KIND_TIME) {
@@ -1239,30 +1461,43 @@ static bool format_numeric_value(double value, CellFormat format, bool date_1904
     return false;
 }
 
+static inline void copy_generic_text(const char* input, bool sanitize_tsv, char* output, int max_len) {
+    if (sanitize_tsv) {
+        escape_tsv_value(input, output, max_len);
+    } else if (max_len > 0) {
+        size_t len = strlen(input);
+        if (len >= (size_t)max_len) {
+            len = (size_t)max_len - 1;
+        }
+        memcpy(output, input, len);
+        output[len] = '\0';
+    }
+}
+
 static void format_generic_scalar(const char* raw_value, bool has_type_attr, const char* type_attr,
                                   int style_index, const Styles* styles, bool formatted_output,
-                                  char* output, int max_len) {
+                                  bool sanitize_tsv, char* output, int max_len) {
     if (formatted_output && has_type_attr && strcmp(type_attr, "b") == 0) {
         if (strcmp(raw_value, "1") == 0) {
-            escape_tsv_value("TRUE", output, max_len);
+            copy_generic_text("TRUE", sanitize_tsv, output, max_len);
         } else if (strcmp(raw_value, "0") == 0) {
-            escape_tsv_value("FALSE", output, max_len);
+            copy_generic_text("FALSE", sanitize_tsv, output, max_len);
         } else {
-            escape_tsv_value(raw_value, output, max_len);
+            copy_generic_text(raw_value, sanitize_tsv, output, max_len);
         }
         return;
     }
 
     if (!formatted_output || !styles || !styles->enabled ||
         (has_type_attr && (strcmp(type_attr, "e") == 0 || strcmp(type_attr, "str") == 0 || strcmp(type_attr, "d") == 0))) {
-        escape_tsv_value(raw_value, output, max_len);
+        copy_generic_text(raw_value, sanitize_tsv, output, max_len);
         return;
     }
 
     char* end_ptr = NULL;
     double numeric_value = strtod(raw_value, &end_ptr);
     if (!end_ptr || *end_ptr != '\0') {
-        escape_tsv_value(raw_value, output, max_len);
+        copy_generic_text(raw_value, sanitize_tsv, output, max_len);
         return;
     }
 
@@ -1272,15 +1507,16 @@ static void format_generic_scalar(const char* raw_value, bool has_type_attr, con
     }
 
     if (!format_numeric_value(numeric_value, format, styles->date_1904, output, max_len)) {
-        escape_tsv_value(raw_value, output, max_len);
+        copy_generic_text(raw_value, sanitize_tsv, output, max_len);
     }
 }
 
 // 공유 문자열 초기화
 void init_shared_strings(SharedStrings* ss) {
     ss->capacity = 1024;  // 작게 시작, 필요에 따라 확장
-    ss->strings = malloc(sizeof(char*) * ss->capacity);
+    ss->items = malloc(sizeof(SharedStringEntry) * (size_t)ss->capacity);
     ss->count = 0;
+    ss->storage = NULL;
 }
 
 static void reserve_shared_strings(SharedStrings* ss, int needed) {
@@ -1289,11 +1525,11 @@ static void reserve_shared_strings(SharedStrings* ss, int needed) {
     }
 
     ss->capacity = needed;
-    ss->strings = realloc(ss->strings, sizeof(char*) * ss->capacity);
+    ss->items = realloc(ss->items, sizeof(SharedStringEntry) * (size_t)ss->capacity);
 }
 
-// XML 엔티티를 제자리에서 언이스케이프 - 최적화 버전
-void unescape_xml_entities(char* str) {
+// XML 엔티티를 제자리에서 언이스케이프 - 최적화 버전 (언이스케이프 후 길이 반환)
+int unescape_xml_entities(char* str) {
     char* src = str;
     char* dst = str;
 
@@ -1345,35 +1581,34 @@ void unescape_xml_entities(char* str) {
         }
     }
     *dst = '\0';
+    return (int)(dst - str);
 }
 
-// 공유 문자열에 문자열 추가
-void add_shared_string(SharedStrings* ss, const char* str) {
+static inline void add_shared_string_entry(SharedStrings* ss, const char* str, uint32_t len, bool needs_tsv_escape) {
     if (ss->count >= ss->capacity) {
-        ss->capacity *= 2;
-        ss->strings = realloc(ss->strings, sizeof(char*) * ss->capacity);
+        ss->capacity = ss->capacity ? ss->capacity * 2 : 1024;
+        ss->items = realloc(ss->items, sizeof(SharedStringEntry) * (size_t)ss->capacity);
     }
 
-    ss->strings[ss->count] = strdup(str);
-
-    // XML 엔티티 언이스케이프
-    if (strchr(ss->strings[ss->count], '&')) {
-        unescape_xml_entities(ss->strings[ss->count]);
-    }
-
+    ss->items[ss->count].data = str;
+    ss->items[ss->count].len = len;
+    ss->items[ss->count].needs_tsv_escape = needs_tsv_escape;
     ss->count++;
 
-    // 디버그: 처음 30개 공유 문자열 출력
 #ifdef DEBUG
-    printf("DEBUG: Shared string [%d] = '%s'\n", ss->count - 1, ss->strings[ss->count - 1]);
+    printf("DEBUG: Shared string [%d] = '%s'\n", ss->count - 1, ss->items[ss->count - 1].data);
 #endif
 }
 
-// 텍스트 내용을 추출하고 모든 태그를 건너뛰며 공유 문자열 XML 파싱
-void parse_shared_strings(const char* xml_data, SharedStrings* ss) {
+// 텍스트 내용을 추출하고 모든 태그를 건너뛰며 공유 문자열 XML을 제자리(in-place) 파싱
+void parse_shared_strings(char* xml_data, SharedStrings* ss) {
     const char* pos = xml_data;
     const char* sst_start = strstr(xml_data, "<sst");
+    bool has_rph = (strstr(xml_data, "<rPh") != NULL);
+    char* dst = xml_data;
     char count_attr[32];
+
+    ss->storage = xml_data;
 
     if (sst_start) {
         const char* sst_end = strchr(sst_start, '>');
@@ -1390,58 +1625,103 @@ void parse_shared_strings(const char* xml_data, SharedStrings* ss) {
 
     // 각 <si> (공유 문자열 항목) 요소 찾기
     while ((pos = strstr(pos, "<si")) != NULL) {
+        char next = pos[3];
+        if (next != '>' && next != '/' && next != ' ' && next != '\t' && next != '\r' && next != '\n') {
+            pos += 3;
+            continue;
+        }
+
         // 자기 닫힘 태그 <si/> 확인
         const char* tag_end = strchr(pos, '>');
         if (!tag_end) break;
 
         if (*(tag_end - 1) == '/') {
             // 자기 닫힘 태그 <si/> - 빈 문자열을 나타냄
-            add_shared_string(ss, "");
+            add_shared_string_entry(ss, "", 0, false);
             pos = tag_end + 1;
             continue;
         }
 
-        // 일반 <si>...</si> 태그
-        if (*(pos + 3) != '>') {
-            // 정확히 "<si>"가 아니면 건너뛰기
-            pos++;
-            continue;
-        }
-
-        pos += 4; // <si> 건너뛰기
+        pos = tag_end + 1; // <si ...> 건너뛰기
         const char* si_end = strstr(pos, "</si>");
         if (!si_end) break;
 
-        // 모든 태그를 건너뛰고 텍스트 내용 추출
-        char text_buffer[MAX_CELL_VALUE] = "";
-        int buffer_pos = 0;
+        // 모든 태그(단, 발음 주석 <rPh>...</rPh> 블록 전체는 제외)를 건너뛰고 제자리(dst)에 기록
+        char* entry_start = dst;
+        int len = 0;
+        bool has_amp = false;
+        bool needs_tsv = false;
         const char* current = pos;
         int inside_tag = 0;
 
-        while (current < si_end && buffer_pos < MAX_CELL_VALUE - 1) {
-            if (*current == '<') {
+        while (current < si_end && len < MAX_CELL_VALUE - 1) {
+            char c = *current;
+            if (c == '<') {
+                if (has_rph && current + 4 <= si_end &&
+                    current[1] == 'r' && current[2] == 'P' && current[3] == 'h' &&
+                    (current + 4 == si_end || current[4] == '>' || current[4] == ' ' ||
+                     current[4] == '\t' || current[4] == '/')) {
+                    const char* rph_tag_end = memchr(current, '>', (size_t)(si_end - current));
+                    if (!rph_tag_end) {
+                        break;
+                    }
+                    if (*(rph_tag_end - 1) == '/') {
+                        current = rph_tag_end + 1;
+                        continue;
+                    }
+                    const char* rph_close = find_in_range(rph_tag_end + 1, si_end, "</rPh>", 6);
+                    if (!rph_close) {
+                        break;
+                    }
+                    current = rph_close + 6;
+                    continue;
+                }
                 inside_tag = 1;  // 태그 시작
-            } else if (*current == '>') {
+            } else if (c == '>') {
                 inside_tag = 0;  // 태그 끝
             } else if (!inside_tag) {
-                // 태그 안이 아니면 버퍼에 문자 추가
-                text_buffer[buffer_pos++] = *current;
+                if (c == '&') {
+                    has_amp = true;
+                } else if (c == '\t' || c == '\n' || c == '\r') {
+                    needs_tsv = true;
+                }
+                entry_start[len++] = c;
             }
             current++;
         }
 
-        text_buffer[buffer_pos] = '\0';
+        entry_start[len] = '\0';
+        if (has_amp) {
+            len = unescape_xml_entities(entry_start);
+        }
 
-        // 공유 문자열에 추가 (올바른 인덱싱을 유지하기 위해 빈 문자열 포함)
-        add_shared_string(ss, text_buffer);
-
+        add_shared_string_entry(ss, entry_start, (uint32_t)len, needs_tsv);
+        dst = entry_start + len + 1;
         pos = si_end + 5; // </si>를 지나서 이동
     }
 }
 
-void parse_shared_strings_generic(const char* xml_data, SharedStrings* ss) {
-    const char* xml_end = xml_data + strlen(xml_data);
+void parse_shared_strings_generic(char* xml_data, size_t xml_len, SharedStrings* ss) {
+    const char* xml_end = xml_data + xml_len;
     const char* pos = xml_data;
+    const char* sst_start = find_next_start_tag_local(xml_data, xml_end, "sst");
+    char* dst = xml_data;
+    char count_attr[32];
+
+    ss->storage = xml_data;
+
+    if (sst_start) {
+        const char* sst_end = find_tag_end_in_range(sst_start, xml_end);
+        if (sst_end) {
+            if (find_attribute_in_range(sst_start, sst_end + 1, "uniqueCount=", 12,
+                                        count_attr, sizeof(count_attr)) >= 0) {
+                reserve_shared_strings(ss, atoi(count_attr));
+            } else if (find_attribute_in_range(sst_start, sst_end + 1, "count=", 6,
+                                               count_attr, sizeof(count_attr)) >= 0) {
+                reserve_shared_strings(ss, atoi(count_attr));
+            }
+        }
+    }
 
     while ((pos = find_next_start_tag_local(pos, xml_end, "si")) != NULL) {
         const char* si_tag_end = find_tag_end_in_range(pos, xml_end);
@@ -1450,7 +1730,7 @@ void parse_shared_strings_generic(const char* xml_data, SharedStrings* ss) {
         }
 
         if (is_self_closing_tag(pos, si_tag_end)) {
-            add_shared_string(ss, "");
+            add_shared_string_entry(ss, "", 0, false);
             pos = si_tag_end + 1;
             continue;
         }
@@ -1460,14 +1740,16 @@ void parse_shared_strings_generic(const char* xml_data, SharedStrings* ss) {
             break;
         }
 
-        char text_buffer[MAX_CELL_VALUE] = "";
-        extract_text_runs(si_tag_end + 1, si_close, text_buffer, sizeof(text_buffer));
-        add_shared_string(ss, text_buffer);
-
         const char* si_close_end = find_tag_end_in_range(si_close, xml_end);
         if (!si_close_end) {
             break;
         }
+
+        int out_len = 0;
+        bool needs_tsv = false;
+        extract_text_runs_ex(si_tag_end + 1, si_close, dst, MAX_CELL_VALUE, &out_len, &needs_tsv);
+        add_shared_string_entry(ss, dst, (uint32_t)out_len, needs_tsv);
+        dst += out_len + 1;
         pos = si_close_end + 1;
     }
 }
@@ -1475,34 +1757,41 @@ void parse_shared_strings_generic(const char* xml_data, SharedStrings* ss) {
 // workbook.xml을 파싱하여 시트 정보 가져오기
 void parse_workbook(const char* xml_data, Workbook* wb, bool export_all_sheets) {
     wb->sheet_count = 0;
+    const char* xml_end = xml_data + strlen(xml_data);
     const char* pos = xml_data;
     char name_attr[MAX_SHEET_NAME];
     char sheet_id_attr[32];
     char rel_id_attr[MAX_REL_ID];
     char state_attr[MAX_SHEET_STATE];
 
-    while ((pos = strstr(pos, "<sheet ")) != NULL) {
-        // 시트 이름 추출
-        if (FIND_ATTR_NAME(pos, name_attr, MAX_SHEET_NAME) < 0) {
-            pos++;
-            continue;
+    while ((pos = find_next_start_tag_local(pos, xml_end, "sheet")) != NULL) {
+        const char* tag_end = find_tag_end_in_range(pos, xml_end);
+        if (!tag_end) {
+            break;
         }
 
-        if (FIND_ATTR_REL_ID(pos, rel_id_attr, sizeof(rel_id_attr)) < 0) {
-            pos++;
+        // 시트 이름 추출
+        if (find_attribute_in_range(pos, tag_end + 1, "name=", 5, name_attr, MAX_SHEET_NAME) < 0) {
+            pos = tag_end + 1;
+            continue;
+        }
+        unescape_xml_entities(name_attr);
+
+        if (find_attribute_in_range(pos, tag_end + 1, "r:id=", 5, rel_id_attr, sizeof(rel_id_attr)) < 0) {
+            pos = tag_end + 1;
             continue;
         }
 
         // 시트 ID 추출
         int sheet_id = wb->sheet_count + 1;
-        if (FIND_ATTR_SHEET_ID(pos, sheet_id_attr, sizeof(sheet_id_attr)) >= 0) {
+        if (find_attribute_in_range(pos, tag_end + 1, "sheetId=", 8, sheet_id_attr, sizeof(sheet_id_attr)) >= 0) {
             sheet_id = atoi(sheet_id_attr);
         }
 
         // 유효하지 않은 문자가 있는 시트 건너뛰기 (A-Z, a-z, 0-9, -, _, *만 허용)
         if (!export_all_sheets && !is_valid_name(name_attr)) {
             printf("Skipping sheet: '%s' (contains invalid characters - only A-Z, a-z, 0-9, -, _, * allowed)\n", name_attr);
-            pos++;
+            pos = tag_end + 1;
             continue;
         }
 
@@ -1514,7 +1803,7 @@ void parse_workbook(const char* xml_data, Workbook* wb, bool export_all_sheets) 
         wb->sheets[wb->sheet_count].rel_id[MAX_REL_ID - 1] = '\0';
         wb->sheets[wb->sheet_count].filename[0] = '\0';
         wb->sheets[wb->sheet_count].output_name[0] = '\0';
-        if (FIND_ATTR_STATE(pos, state_attr, sizeof(state_attr)) >= 0) {
+        if (find_attribute_in_range(pos, tag_end + 1, "state=", 6, state_attr, sizeof(state_attr)) >= 0) {
             strncpy(wb->sheets[wb->sheet_count].state, state_attr, MAX_SHEET_STATE - 1);
             wb->sheets[wb->sheet_count].state[MAX_SHEET_STATE - 1] = '\0';
         } else {
@@ -1533,26 +1822,32 @@ void parse_workbook(const char* xml_data, Workbook* wb, bool export_all_sheets) 
         wb->sheets[wb->sheet_count].warning_count = 0;
 
         wb->sheet_count++;
-        pos++;
+        pos = tag_end + 1;
     }
 }
 
 void resolve_sheet_filenames(const char* xml_data, Workbook* wb) {
+    const char* xml_end = xml_data + strlen(xml_data);
     const char* pos = xml_data;
     char id_attr[MAX_REL_ID];
     char target_attr[MAX_SHEET_NAME];
     char type_attr[128];
 
-    while ((pos = strstr(pos, "<Relationship ")) != NULL) {
-        if (FIND_ATTR_ID(pos, id_attr, sizeof(id_attr)) < 0 ||
-            FIND_ATTR_TARGET(pos, target_attr, sizeof(target_attr)) < 0 ||
-            FIND_ATTR_TYPE(pos, type_attr, sizeof(type_attr)) < 0) {
-            pos++;
+    while ((pos = find_next_start_tag_local(pos, xml_end, "Relationship")) != NULL) {
+        const char* tag_end = find_tag_end_in_range(pos, xml_end);
+        if (!tag_end) {
+            break;
+        }
+
+        if (find_attribute_in_range(pos, tag_end + 1, "Id=", 3, id_attr, sizeof(id_attr)) < 0 ||
+            find_attribute_in_range(pos, tag_end + 1, "Target=", 7, target_attr, sizeof(target_attr)) < 0 ||
+            find_attribute_in_range(pos, tag_end + 1, "Type=", 5, type_attr, sizeof(type_attr)) < 0) {
+            pos = tag_end + 1;
             continue;
         }
 
         if (!strstr(type_attr, "/worksheet")) {
-            pos++;
+            pos = tag_end + 1;
             continue;
         }
 
@@ -1573,7 +1868,7 @@ void resolve_sheet_filenames(const char* xml_data, Workbook* wb) {
             break;
         }
 
-        pos++;
+        pos = tag_end + 1;
     }
 }
 
@@ -1626,25 +1921,25 @@ static inline bool parse_cell_ref_parts(const char* ref, int* row, int* col) {
     return true;
 }
 
-static void parse_hidden_columns_xml(const char* xml_data, HiddenColumns* hidden_columns) {
-    const char* xml_end = xml_data + strlen(xml_data);
+static void parse_hidden_columns_xml(const char* xml_data, size_t xml_len, HiddenColumns* hidden_columns) {
+    const char* xml_end = xml_data + xml_len;
+    const char* sheet_data = find_next_start_tag_local(xml_data, xml_end, "sheetData");
+    const char* search_end = sheet_data ? sheet_data : xml_end;
     const char* pos = xml_data;
-    char tag_buffer[256];
     char min_attr[32];
     char max_attr[32];
     char hidden_attr[16];
 
-    while ((pos = find_next_start_tag_local(pos, xml_end, "col")) != NULL) {
-        const char* tag_end = find_tag_end_in_range(pos, xml_end);
+    while ((pos = find_next_start_tag_local(pos, search_end, "col")) != NULL) {
+        const char* tag_end = find_tag_end_in_range(pos, search_end);
         if (!tag_end) {
             break;
         }
 
-        copy_tag_range(pos, tag_end, tag_buffer, sizeof(tag_buffer));
-        if (FIND_ATTR_HIDDEN(tag_buffer, hidden_attr, sizeof(hidden_attr)) >= 0 &&
+        if (find_attribute_in_range(pos, tag_end + 1, "hidden=", 7, hidden_attr, sizeof(hidden_attr)) >= 0 &&
             attr_is_true(hidden_attr) &&
-            FIND_ATTR_MIN(tag_buffer, min_attr, sizeof(min_attr)) >= 0 &&
-            FIND_ATTR_MAX(tag_buffer, max_attr, sizeof(max_attr)) >= 0) {
+            find_attribute_in_range(pos, tag_end + 1, "min=", 4, min_attr, sizeof(min_attr)) >= 0 &&
+            find_attribute_in_range(pos, tag_end + 1, "max=", 4, max_attr, sizeof(max_attr)) >= 0) {
             add_hidden_column_range(hidden_columns, atoi(min_attr) - 1, atoi(max_attr) - 1);
         }
 
@@ -1662,11 +1957,21 @@ static bool parse_cell_ref(const char* ref, int* row, int* col) {
     return *row >= 0 && *col >= 0;
 }
 
-static void parse_merge_regions_xml(const char* xml_data, MergeRegions* merge_regions) {
-    const char* xml_end = xml_data + strlen(xml_data);
-    const char* pos = xml_data;
-    char tag_buffer[256];
+static void parse_merge_regions_xml(const char* xml_data, size_t xml_len, MergeRegions* merge_regions) {
+    const char* xml_end = xml_data + xml_len;
+    const char* hint = find_in_range(xml_data, xml_end, "mergeCell", 9);
+    const char* pos;
     char ref_attr[64];
+
+    if (!hint) {
+        return;
+    }
+
+    // Back up to the '<' opening the first mergeCells/mergeCell tag
+    pos = hint;
+    while (pos > xml_data && *pos != '<') {
+        pos--;
+    }
 
     while ((pos = find_next_start_tag_local(pos, xml_end, "mergeCell")) != NULL) {
         const char* tag_end = find_tag_end_in_range(pos, xml_end);
@@ -1674,8 +1979,7 @@ static void parse_merge_regions_xml(const char* xml_data, MergeRegions* merge_re
             break;
         }
 
-        copy_tag_range(pos, tag_end, tag_buffer, sizeof(tag_buffer));
-        if (FIND_ATTR_REF(tag_buffer, ref_attr, sizeof(ref_attr)) >= 0) {
+        if (find_attribute_in_range(pos, tag_end + 1, "ref=", 4, ref_attr, sizeof(ref_attr)) >= 0) {
             char start_ref[32];
             char end_ref[32];
             const char* separator = strchr(ref_attr, ':');
@@ -1708,20 +2012,94 @@ static void parse_merge_regions_xml(const char* xml_data, MergeRegions* merge_re
 
         pos = tag_end + 1;
     }
+
+    finalize_merge_regions(merge_regions);
 }
 
-static void register_merge_anchor_value(MergeRegions* merge_regions, int row, int col, const char* value) {
-    for (int i = 0; i < merge_regions->count; i++) {
+static void register_merge_anchor_value(MergeRegions* merge_regions, int row, int col,
+                                        const char* value, uint32_t value_len) {
+    if (merge_regions->count == 0) {
+        return;
+    }
+
+    int lo = 0;
+    int hi = merge_regions->count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        const MergeRegion* r = &merge_regions->regions[mid];
+        if (r->start_row < row || (r->start_row == row && r->start_col < col)) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    for (int i = lo; i < merge_regions->count; i++) {
         MergeRegion* region = &merge_regions->regions[i];
-        if (region->start_row == row && region->start_col == col) {
-            strncpy(region->value, value, sizeof(region->value) - 1);
-            region->value[sizeof(region->value) - 1] = '\0';
-            region->value_set = true;
+        if (region->start_row != row || region->start_col != col) {
+            break;
+        }
+        char* copy = malloc((size_t)value_len + 1);
+        if (!copy) {
+            fprintf(stderr, "Error: Memory allocation failed\n");
+            exit(1);
+        }
+        if (value_len > 0) {
+            memcpy(copy, value, value_len);
+        }
+        copy[value_len] = '\0';
+        free(region->value);
+        region->value = copy;
+        region->value_len = value_len;
+        region->value_set = true;
+        if (region->end_row > merge_regions->max_end_row_with_value) {
+            merge_regions->max_end_row_with_value = region->end_row;
         }
     }
 }
 
+static void push_active_merge(MergeRegions* merge_regions, int region_idx) {
+    if (merge_regions->active_count >= merge_regions->active_capacity) {
+        merge_regions->active_capacity = merge_regions->active_capacity ? merge_regions->active_capacity * 2 : 16;
+        merge_regions->active_indices = realloc(merge_regions->active_indices,
+                                                sizeof(int) * (size_t)merge_regions->active_capacity);
+    }
+    merge_regions->active_indices[merge_regions->active_count++] = region_idx;
+}
+
 static void apply_merge_regions_to_row(MergeRegions* merge_regions, int row, RowBuffer* row_buffer) {
+    if (merge_regions->count == 0) {
+        return;
+    }
+
+    if (merge_regions->sorted && row >= merge_regions->last_sweep_row) {
+        while (merge_regions->next_region_idx < merge_regions->count &&
+               merge_regions->regions[merge_regions->next_region_idx].start_row <= row) {
+            if (merge_regions->regions[merge_regions->next_region_idx].end_row >= row) {
+                push_active_merge(merge_regions, merge_regions->next_region_idx);
+            }
+            merge_regions->next_region_idx++;
+        }
+
+        int i = 0;
+        while (i < merge_regions->active_count) {
+            MergeRegion* region = &merge_regions->regions[merge_regions->active_indices[i]];
+            if (region->end_row < row) {
+                merge_regions->active_indices[i] = merge_regions->active_indices[--merge_regions->active_count];
+                continue;
+            }
+            if (region->value_set) {
+                for (int col = region->start_col; col <= region->end_col; col++) {
+                    add_row_cell_if_missing(row_buffer, col, region->value, region->value_len);
+                }
+            }
+            i++;
+        }
+
+        merge_regions->last_sweep_row = row;
+        return;
+    }
+
     for (int i = 0; i < merge_regions->count; i++) {
         MergeRegion* region = &merge_regions->regions[i];
         if (!region->value_set || row < region->start_row || row > region->end_row) {
@@ -1729,7 +2107,7 @@ static void apply_merge_regions_to_row(MergeRegions* merge_regions, int row, Row
         }
 
         for (int col = region->start_col; col <= region->end_col; col++) {
-            add_row_cell_if_missing(row_buffer, col, region->value);
+            add_row_cell_if_missing(row_buffer, col, region->value, region->value_len);
         }
     }
 }
@@ -1752,36 +2130,37 @@ static int find_last_visible_col_in_range(int start_col, int end_col, const Hidd
     return -1;
 }
 
-static int scan_generic_visible_max_col(const char* xml_data, int start_row, bool skip_hidden,
+static int scan_generic_visible_max_col(const char* xml_data, size_t xml_len, int start_row, bool skip_hidden,
                                         const HiddenColumns* hidden_columns, const MergeRegions* merge_regions) {
-    const char* xml_end = xml_data + strlen(xml_data);
+    const char* xml_end = xml_data + xml_len;
     const char* pos = xml_data;
     int max_visible_col = -1;
+    int inferred_row = -1;
 
     while ((pos = find_next_start_tag_local(pos, xml_end, "row")) != NULL) {
         const char* row_tag_end = find_tag_end_in_range(pos, xml_end);
         const char* row_close;
         const char* row_close_end;
-        char row_open_tag[256];
         char row_attr[32];
         char hidden_attr[16];
-        int row = -1;
+        int row;
         bool row_hidden = false;
 
         if (!row_tag_end) {
             break;
         }
 
-        copy_tag_range(pos, row_tag_end, row_open_tag, sizeof(row_open_tag));
         row_close = is_self_closing_tag(pos, row_tag_end) ? NULL : find_next_end_tag_local(row_tag_end + 1, xml_end, "row");
         row_close_end = row_close ? find_tag_end_in_range(row_close, xml_end) : row_tag_end;
         if (!row_close_end) {
             break;
         }
 
-        if (find_attribute(row_open_tag, "r=", 2, row_attr, sizeof(row_attr)) >= 0) {
+        row = inferred_row + 1;
+        if (find_attribute_in_range(pos, row_tag_end + 1, "r=", 2, row_attr, sizeof(row_attr)) >= 0) {
             row = atoi(row_attr) - 1;
         }
+        inferred_row = row;
 
         if (row < start_row) {
             pos = row_close_end + 1;
@@ -1789,7 +2168,7 @@ static int scan_generic_visible_max_col(const char* xml_data, int start_row, boo
         }
 
         if (skip_hidden &&
-            FIND_ATTR_HIDDEN(row_open_tag, hidden_attr, sizeof(hidden_attr)) >= 0 &&
+            find_attribute_in_range(pos, row_tag_end + 1, "hidden=", 7, hidden_attr, sizeof(hidden_attr)) >= 0 &&
             attr_is_true(hidden_attr)) {
             row_hidden = true;
         }
@@ -1798,7 +2177,6 @@ static int scan_generic_visible_max_col(const char* xml_data, int start_row, boo
             const char* cell_pos = row_tag_end + 1;
             while ((cell_pos = find_next_start_tag_local(cell_pos, row_close, "c")) != NULL) {
                 const char* cell_tag_end = find_tag_end_in_range(cell_pos, row_close);
-                char cell_open_tag[512];
                 char r_attr[32];
                 int col;
 
@@ -1806,24 +2184,15 @@ static int scan_generic_visible_max_col(const char* xml_data, int start_row, boo
                     break;
                 }
 
-                copy_tag_range(cell_pos, cell_tag_end, cell_open_tag, sizeof(cell_open_tag));
-                if (FIND_ATTR_R(cell_open_tag, r_attr, sizeof(r_attr)) >= 0) {
+                if (find_attribute_in_range(cell_pos, cell_tag_end + 1, "r=", 2, r_attr, sizeof(r_attr)) >= 0) {
                     col = col_ref_to_num(r_attr);
                     if (!is_hidden_column(hidden_columns, col) && col > max_visible_col) {
                         max_visible_col = col;
                     }
                 }
 
-                if (is_self_closing_tag(cell_pos, cell_tag_end)) {
-                    cell_pos = cell_tag_end + 1;
-                } else {
-                    const char* cell_close = find_next_end_tag_local(cell_tag_end + 1, row_close, "c");
-                    const char* cell_close_end = cell_close ? find_tag_end_in_range(cell_close, row_close) : NULL;
-                    if (!cell_close_end) {
-                        break;
-                    }
-                    cell_pos = cell_close_end + 1;
-                }
+                // <c> cannot nest another <c>, so jump straight past the opening tag
+                cell_pos = cell_tag_end + 1;
             }
         }
 
@@ -1860,17 +2229,18 @@ static void emit_row_buffer(RowBuffer* row_buffer, const HiddenColumns* hidden_c
 
         for (int gap_col = last_col + 1; gap_col < col; gap_col++) {
             if (!is_hidden_column(hidden_columns, gap_col)) {
-                filter_push(output, "");
+                filter_push_len(output, "", 0);
             }
         }
 
-        filter_push(output, row_buffer->cells[i].value);
+        filter_push_len(output, row_buffer->text_buf + row_buffer->cells[i].offset,
+                        (int)row_buffer->cells[i].len);
         last_col = col;
     }
 
     for (int gap_col = last_col + 1; gap_col <= target_max_col; gap_col++) {
         if (!is_hidden_column(hidden_columns, gap_col)) {
-            filter_push(output, "");
+            filter_push_len(output, "", 0);
             last_col = gap_col;
         }
     }
@@ -1880,14 +2250,8 @@ static void emit_row_buffer(RowBuffer* row_buffer, const HiddenColumns* hidden_c
     }
 }
 
-static int max_merge_row_with_values(const MergeRegions* merge_regions) {
-    int max_row = -1;
-    for (int i = 0; i < merge_regions->count; i++) {
-        if (merge_regions->regions[i].value_set && merge_regions->regions[i].end_row > max_row) {
-            max_row = merge_regions->regions[i].end_row;
-        }
-    }
-    return max_row;
+static inline int max_merge_row_with_values(const MergeRegions* merge_regions) {
+    return merge_regions->max_end_row_with_value;
 }
 
 static void emit_synthetic_merge_rows(int first_row, int last_row,
@@ -1896,7 +2260,7 @@ static void emit_synthetic_merge_rows(int first_row, int last_row,
                                       int target_max_col,
                                       RowBuffer* row_buffer,
                                       Filter* output) {
-    for (int row = first_row; row < last_row; row++) {
+    for (int row = first_row; row < last_row && !filter_should_stop(output); row++) {
         clear_row_buffer(row_buffer);
         apply_merge_regions_to_row(merge_regions, row, row_buffer);
         if (row_buffer_has_visible_cells(row_buffer, hidden_columns) || target_max_col >= 0) {
@@ -1921,8 +2285,8 @@ void escape_tsv_value(const char* input, char* output, int max_len) {
     output[j] = '\0';
 }
 
-static inline void escape_tsv_value_range(const char* start, const char* end,
-                                          char* output, int max_len) {
+static inline int escape_tsv_value_range(const char* start, const char* end,
+                                         char* output, int max_len) {
     int j = 0;
 
     while (start < end && j < max_len - 1) {
@@ -1935,10 +2299,12 @@ static inline void escape_tsv_value_range(const char* start, const char* end,
     }
 
     output[j] = '\0';
+    return j;
 }
 
 static inline int parse_int_range(const char* start, const char* end) {
     int value = 0;
+    bool has_digit = false;
 
     while (start < end && isspace((unsigned char)*start)) {
         start++;
@@ -1946,10 +2312,11 @@ static inline int parse_int_range(const char* start, const char* end) {
 
     while (start < end && isdigit((unsigned char)*start)) {
         value = value * 10 + (*start - '0');
+        has_digit = true;
         start++;
     }
 
-    return value;
+    return has_digit ? value : -1;
 }
 
 // 시트 이름에서 안전한 파일명용 베이스 이름 생성
@@ -2055,7 +2422,8 @@ static bool output_name_exists(char used_names[][MAX_OUTPUT_FILENAME], int used_
 }
 
 static void parse_sheet_dimension_xml(const char* xml_data, int* row_count, int* col_count) {
-    const char* pos = strstr(xml_data, "<dimension ");
+    const char* pos = xml_data;
+    const char* tag_end = NULL;
     char ref_attr[64];
     char start_ref[32];
     char end_ref[32];
@@ -2068,7 +2436,17 @@ static void parse_sheet_dimension_xml(const char* xml_data, int* row_count, int*
     *row_count = -1;
     *col_count = -1;
 
-    if (!pos || FIND_ATTR_REF(pos, ref_attr, sizeof(ref_attr)) < 0) {
+    while ((pos = strstr(pos, "<dimension")) != NULL) {
+        char next = pos[10];
+        if (next == ' ' || next == '\t' || next == '\r' || next == '\n' || next == '/' || next == '>') {
+            tag_end = find_tag_end(pos);
+            break;
+        }
+        pos += 10;
+    }
+
+    if (!pos || !tag_end ||
+        find_attribute_in_range(pos, tag_end + 1, "ref=", 4, ref_attr, sizeof(ref_attr)) < 0) {
         return;
     }
 
@@ -2332,14 +2710,33 @@ void parse_worksheet(const char* xml_data, SharedStrings* ss, int start_row, Fil
             }
         }
 
-        // 빈 열을 탭으로 채우기 (last_col과 현재 col 사이의 열들)
-        int tabs_needed = col - last_col - 1;
+        // 빈 열을 탭으로 채우기 (last_col과 현재 col 사이의 열들, MAX_COLUMNS 상한 내)
+        int gap_target = col < MAX_COLUMNS ? col : MAX_COLUMNS;
+        int tabs_needed = gap_target - last_col - 1;
 
         for (int i = 0; i < tabs_needed; i++) {
-            filter_push(output, "");
+            filter_push_len(output, "", 0);
+        }
+
+        if (col >= MAX_COLUMNS) {
+            last_row = row;
+            last_col = col;
+            pos = cell_end;
+            continue;
+        }
+
+        // 데이터 행에서 유효하지 않은 컬럼은 XML 값 추출/조회/이스케이프 자체를 스킵
+        if (!filter_is_col_valid_for_data(output, col)) {
+            filter_push_len(output, "", 0);
+            last_row = row;
+            last_col = col;
+            pos = cell_end;
+            continue;
         }
 
         has_t_attr = find_attribute_in_range(pos, tag_close + 1, "t=", 2, t_attr, sizeof(t_attr)) >= 0;
+        const char* push_ptr = cell_value;
+        int push_len = 0;
         cell_value[0] = '\0';
 
         if (!self_closing) {
@@ -2353,48 +2750,41 @@ void parse_worksheet(const char* xml_data, SharedStrings* ss, int start_row, Fil
                     if (has_t_attr && strcmp(t_attr, "s") == 0) {
                         int str_index = parse_int_range(value_start, value_end);
                         if (str_index >= 0 && str_index < ss->count) {
-                            escape_tsv_value(ss->strings[str_index], cell_value, MAX_CELL_VALUE);
+                            const SharedStringEntry* entry = &ss->items[str_index];
+                            if (!entry->needs_tsv_escape) {
+                                push_ptr = entry->data;
+                                push_len = (int)entry->len;
+                            } else {
+                                push_len = escape_tsv_value_range(entry->data, entry->data + entry->len,
+                                                                  cell_value, MAX_CELL_VALUE);
+                            }
                         }
 #ifdef DEBUG
                         printf("DEBUG: Cell %s [+%dtabs] : shared_string[%d] : '%s'\n",
-                               r_attr, tabs_needed, str_index, cell_value);
+                               r_attr, tabs_needed, str_index, push_ptr);
 #endif
                     } else {
-                        escape_tsv_value_range(value_start, value_end, cell_value, MAX_CELL_VALUE);
+                        push_len = escape_tsv_value_range(value_start, value_end, cell_value, MAX_CELL_VALUE);
+                        if (memchr(cell_value, '&', (size_t)push_len)) {
+                            push_len = unescape_xml_entities(cell_value);
+                        }
 #ifdef DEBUG
                         printf("DEBUG: Cell %s [+%dtabs] : direct_value : '%s'\n",
                                r_attr, tabs_needed, cell_value);
 #endif
                     }
                 }
-            }
-
-            if (!cell_value[0]) {
-                const char* inline_start = find_in_range(tag_close + 1, cell_content_end, "<is><t>", 7);
-                if (inline_start) {
-                    const char* inline_end;
-                    inline_start += 7;
-                    inline_end = find_in_range(inline_start, cell_content_end, "</t></is>", 9);
-                    if (inline_end) {
-                        escape_tsv_value_range(inline_start, inline_end, cell_value, MAX_CELL_VALUE);
-                    }
-                }
-            }
-
-            if (!cell_value[0]) {
-                const char* text_start = find_in_range(tag_close + 1, cell_content_end, "<t>", 3);
-                if (text_start) {
-                    const char* text_end;
-                    text_start += 3;
-                    text_end = find_in_range(text_start, cell_content_end, "</t>", 4);
-                    if (text_end) {
-                        escape_tsv_value_range(text_start, text_end, cell_value, MAX_CELL_VALUE);
-                    }
+            } else if ((has_t_attr && strcmp(t_attr, "inlineStr") == 0) ||
+                       find_in_range(tag_close + 1, cell_content_end, "<t", 2) != NULL) {
+                char inline_raw[MAX_CELL_VALUE];
+                if (extract_inline_string_text(tag_close + 1, cell_content_end, inline_raw, sizeof(inline_raw))) {
+                    push_len = escape_tsv_value_range(inline_raw, inline_raw + strlen(inline_raw),
+                                                      cell_value, MAX_CELL_VALUE);
                 }
             }
         }
 
-        filter_push(output, cell_value);
+        filter_push_len(output, push_ptr, push_len);
 
         last_row = row;
         last_col = col;
@@ -2409,37 +2799,54 @@ void parse_worksheet(const char* xml_data, SharedStrings* ss, int start_row, Fil
     }
 }
 
-static void extract_generic_cell_value(const char* cell_open_tag,
+static void extract_generic_cell_value(const char* cell_tag_start,
+                                       const char* cell_tag_end,
                                        const char* cell_content_start,
                                        const char* cell_close,
                                        bool self_closing,
                                        SharedStrings* ss,
                                        const Styles* styles,
                                        bool formatted_output,
+                                       bool sanitize_tsv,
                                        char* cell_value,
-                                       int max_len) {
+                                       int max_len,
+                                       const char** out_ptr,
+                                       uint32_t* out_len) {
     char s_attr[32];
     char t_attr[32];
     char v_content[MAX_CELL_VALUE];
-    bool has_type_attr = FIND_ATTR_T(cell_open_tag, t_attr, sizeof(t_attr)) >= 0;
+    bool has_type_attr = find_attribute_in_range(cell_tag_start, cell_tag_end + 1, "t=", 2, t_attr, sizeof(t_attr)) >= 0;
     int style_index = -1;
 
-    if (FIND_ATTR_S(cell_open_tag, s_attr, sizeof(s_attr)) >= 0) {
+    *out_ptr = "";
+    *out_len = 0;
+
+    if (self_closing) {
+        return;
+    }
+
+    if (formatted_output &&
+        find_attribute_in_range(cell_tag_start, cell_tag_end + 1, "s=", 2, s_attr, sizeof(s_attr)) >= 0) {
         style_index = atoi(s_attr);
     }
 
     v_content[0] = '\0';
     cell_value[0] = '\0';
 
-    if (self_closing) {
-        return;
-    }
-
     if (has_type_attr && strcmp(t_attr, "s") == 0) {
         if (extract_first_tag_text(cell_content_start, cell_close, "v", v_content, sizeof(v_content))) {
-            int str_index = atoi(v_content);
+            int str_index = parse_int_range(v_content, v_content + strlen(v_content));
             if (str_index >= 0 && str_index < ss->count) {
-                escape_tsv_value(ss->strings[str_index], cell_value, max_len);
+                const SharedStringEntry* entry = &ss->items[str_index];
+                if (!sanitize_tsv || !entry->needs_tsv_escape) {
+                    *out_ptr = entry->data;
+                    *out_len = entry->len;
+                } else {
+                    int len = escape_tsv_value_range(entry->data, entry->data + entry->len,
+                                                     cell_value, max_len);
+                    *out_ptr = cell_value;
+                    *out_len = (uint32_t)len;
+                }
             }
         }
         return;
@@ -2447,33 +2854,41 @@ static void extract_generic_cell_value(const char* cell_open_tag,
 
     if (has_type_attr && strcmp(t_attr, "inlineStr") == 0) {
         if (extract_inline_string_text(cell_content_start, cell_close, v_content, sizeof(v_content))) {
-            escape_tsv_value(v_content, cell_value, max_len);
+            copy_generic_text(v_content, sanitize_tsv, cell_value, max_len);
+            *out_ptr = cell_value;
+            *out_len = (uint32_t)strlen(cell_value);
         }
         return;
     }
 
     if (extract_first_tag_text(cell_content_start, cell_close, "v", v_content, sizeof(v_content))) {
         format_generic_scalar(v_content, has_type_attr, t_attr, style_index, styles,
-                              formatted_output, cell_value, max_len);
+                              formatted_output, sanitize_tsv, cell_value, max_len);
+        *out_ptr = cell_value;
+        *out_len = (uint32_t)strlen(cell_value);
         return;
     }
 
     if (extract_inline_string_text(cell_content_start, cell_close, v_content, sizeof(v_content))) {
-        escape_tsv_value(v_content, cell_value, max_len);
+        copy_generic_text(v_content, sanitize_tsv, cell_value, max_len);
+        *out_ptr = cell_value;
+        *out_len = (uint32_t)strlen(cell_value);
     }
 }
 
-void parse_worksheet_generic(const char* xml_data, SharedStrings* ss, const Styles* styles,
+void parse_worksheet_generic(const char* xml_data, size_t xml_len, SharedStrings* ss, const Styles* styles,
                              const HiddenColumns* hidden_columns, MergeRegions* merge_regions,
                              int start_row, bool formatted_output, bool skip_hidden,
                              Filter* output) {
-    const char* xml_end = xml_data + strlen(xml_data);
+    const char* xml_end = xml_data + xml_len;
     const char* pos = xml_data;
     int last_parsed_row = -1;
     int inferred_row = -1;
-    int target_max_col = scan_generic_visible_max_col(xml_data, start_row, skip_hidden,
+    bool sanitize_tsv = (output->output_format == OUTPUT_FORMAT_TSV);
+    int target_max_col = scan_generic_visible_max_col(xml_data, xml_len, start_row, skip_hidden,
                                                       hidden_columns, merge_regions);
     RowBuffer row_buffer;
+    char cell_value[MAX_CELL_VALUE];
 
     init_row_buffer(&row_buffer);
 
@@ -2484,7 +2899,6 @@ void parse_worksheet_generic(const char* xml_data, SharedStrings* ss, const Styl
         const char* row_close;
         const char* row_close_end;
         bool self_closing_row;
-        char row_open_tag[256];
         char row_attr[32];
         char hidden_attr[16];
         int row;
@@ -2494,7 +2908,6 @@ void parse_worksheet_generic(const char* xml_data, SharedStrings* ss, const Styl
             break;
         }
 
-        copy_tag_range(pos, row_tag_end, row_open_tag, sizeof(row_open_tag));
         self_closing_row = is_self_closing_tag(pos, row_tag_end);
         row_content_start = row_tag_end + 1;
         row_close = self_closing_row ? NULL : find_next_end_tag_local(row_content_start, xml_end, "row");
@@ -2509,7 +2922,7 @@ void parse_worksheet_generic(const char* xml_data, SharedStrings* ss, const Styl
         }
 
         row = inferred_row + 1;
-        if (find_attribute(row_open_tag, "r=", 2, row_attr, sizeof(row_attr)) >= 0) {
+        if (find_attribute_in_range(pos, row_tag_end + 1, "r=", 2, row_attr, sizeof(row_attr)) >= 0) {
             row = atoi(row_attr) - 1;
         }
         inferred_row = row;
@@ -2531,7 +2944,7 @@ void parse_worksheet_generic(const char* xml_data, SharedStrings* ss, const Styl
         clear_row_buffer(&row_buffer);
 
         if (skip_hidden &&
-            FIND_ATTR_HIDDEN(row_open_tag, hidden_attr, sizeof(hidden_attr)) >= 0 &&
+            find_attribute_in_range(pos, row_tag_end + 1, "hidden=", 7, hidden_attr, sizeof(hidden_attr)) >= 0 &&
             attr_is_true(hidden_attr)) {
             row_hidden = true;
         }
@@ -2545,16 +2958,15 @@ void parse_worksheet_generic(const char* xml_data, SharedStrings* ss, const Styl
                 const char* cell_close;
                 const char* cell_close_end;
                 bool self_closing_cell;
-                char cell_open_tag[512];
                 char r_attr[32];
-                char cell_value[MAX_CELL_VALUE];
+                const char* val_ptr = "";
+                uint32_t val_len = 0;
                 int col;
 
                 if (!cell_tag_end) {
                     break;
                 }
 
-                copy_tag_range(cell_pos, cell_tag_end, cell_open_tag, sizeof(cell_open_tag));
                 self_closing_cell = is_self_closing_tag(cell_pos, cell_tag_end);
                 cell_content_start = cell_tag_end + 1;
                 cell_close = self_closing_cell ? NULL : find_next_end_tag_local(cell_content_start, row_close, "c");
@@ -2563,16 +2975,18 @@ void parse_worksheet_generic(const char* xml_data, SharedStrings* ss, const Styl
                     continue;
                 }
 
-                if (FIND_ATTR_R(cell_open_tag, r_attr, sizeof(r_attr)) < 0) {
+                if (find_attribute_in_range(cell_pos, cell_tag_end + 1, "r=", 2, r_attr, sizeof(r_attr)) < 0) {
                     cell_pos = self_closing_cell ? cell_tag_end + 1 : cell_close + 1;
                     continue;
                 }
 
                 col = col_ref_to_num(r_attr);
-                extract_generic_cell_value(cell_open_tag, cell_content_start, cell_close, self_closing_cell,
-                                           ss, styles, formatted_output, cell_value, sizeof(cell_value));
-                add_row_cell(&row_buffer, col, cell_value);
-                register_merge_anchor_value(merge_regions, row, col, cell_value);
+                extract_generic_cell_value(cell_pos, cell_tag_end, cell_content_start, cell_close,
+                                           self_closing_cell, ss, styles, formatted_output,
+                                           sanitize_tsv, cell_value, sizeof(cell_value),
+                                           &val_ptr, &val_len);
+                add_row_cell(&row_buffer, col, val_ptr, val_len);
+                register_merge_anchor_value(merge_regions, row, col, val_ptr, val_len);
 
                 if (self_closing_cell) {
                     cell_pos = cell_tag_end + 1;
@@ -2616,12 +3030,35 @@ void parse_worksheet_generic(const char* xml_data, SharedStrings* ss, const Styl
 
 // 공유 문자열 메모리 해제
 void free_shared_strings(SharedStrings* ss) {
-    for (int i = 0; i < ss->count; i++) {
-        free(ss->strings[i]);
-    }
-    free(ss->strings);
+    free(ss->items);
+    free(ss->storage);
+    ss->items = NULL;
+    ss->storage = NULL;
     ss->count = 0;
     ss->capacity = 0;
+}
+
+static char* extract_zip_entry_string(mz_zip_archive* zip, int file_index, size_t* out_size) {
+    size_t entry_size = mz_zip_reader_get_file_size(zip, file_index);
+    if ((uint64_t)entry_size > MZ_ZIP_MAX_ENTRY_UNCOMP_SIZE) {
+        return NULL;
+    }
+
+    char* data = malloc(entry_size + 1);
+    if (!data) {
+        return NULL;
+    }
+
+    if (!mz_zip_reader_extract_to_mem(zip, file_index, data, entry_size)) {
+        free(data);
+        return NULL;
+    }
+
+    data[entry_size] = '\0';
+    if (out_size) {
+        *out_size = entry_size;
+    }
+    return data;
 }
 
 int main(int argc, char* argv[]) {
@@ -3006,14 +3443,12 @@ int main(int argc, char* argv[]) {
         goto cleanup;
     }
 
-    size_t workbook_size = mz_zip_reader_get_file_size(&zip, workbook_index);
-    char* workbook_data = malloc(workbook_size + 1);
-    if (!mz_zip_reader_extract_to_mem(&zip, workbook_index, workbook_data, workbook_size)) {
+    size_t workbook_size = 0;
+    char* workbook_data = extract_zip_entry_string(&zip, workbook_index, &workbook_size);
+    if (!workbook_data) {
         fprintf(stderr, "Error: Could not extract workbook.xml\n");
-        free(workbook_data);
         goto cleanup;
     }
-    workbook_data[workbook_size] = '\0';
     styles.date_1904 = workbook_uses_1904_date_system(workbook_data);
     parse_workbook(workbook_data, &workbook, export_all_sheets);
     free(workbook_data);
@@ -3024,14 +3459,12 @@ int main(int argc, char* argv[]) {
         goto cleanup;
     }
 
-    size_t workbook_rels_size = mz_zip_reader_get_file_size(&zip, workbook_rels_index);
-    char* workbook_rels_data = malloc(workbook_rels_size + 1);
-    if (!mz_zip_reader_extract_to_mem(&zip, workbook_rels_index, workbook_rels_data, workbook_rels_size)) {
+    size_t workbook_rels_size = 0;
+    char* workbook_rels_data = extract_zip_entry_string(&zip, workbook_rels_index, &workbook_rels_size);
+    if (!workbook_rels_data) {
         fprintf(stderr, "Error: Could not extract workbook.xml.rels\n");
-        free(workbook_rels_data);
         goto cleanup;
     }
-    workbook_rels_data[workbook_rels_size] = '\0';
     resolve_sheet_filenames(workbook_rels_data, &workbook);
     free(workbook_rels_data);
 
@@ -3084,6 +3517,7 @@ int main(int argc, char* argv[]) {
     }
 
     if (list_sheets) {
+        char prefix_buf[16384 + 1];
         for (int i = 0; i < workbook.sheet_count; i++) {
             int worksheet_index;
             if (workbook.sheets[i].filename[0] == '\0') {
@@ -3094,12 +3528,22 @@ int main(int argc, char* argv[]) {
             }
 
             size_t worksheet_size = mz_zip_reader_get_file_size(&zip, worksheet_index);
-            char* worksheet_data = malloc(worksheet_size + 1);
-            if (!mz_zip_reader_extract_to_mem(&zip, worksheet_index, worksheet_data, worksheet_size)) {
-                free(worksheet_data);
+            size_t prefix_len = 0;
+            if (mz_zip_reader_extract_prefix_to_mem(&zip, worksheet_index, prefix_buf,
+                                                    sizeof(prefix_buf) - 1, &prefix_len)) {
+                prefix_buf[prefix_len] = '\0';
+                parse_sheet_dimension_xml(prefix_buf, &workbook.sheets[i].approx_rows, &workbook.sheets[i].approx_cols);
+                if (workbook.sheets[i].approx_rows >= 0 ||
+                    prefix_len >= worksheet_size ||
+                    strstr(prefix_buf, "<sheetData") != NULL) {
+                    continue;
+                }
+            }
+
+            char* worksheet_data = extract_zip_entry_string(&zip, worksheet_index, NULL);
+            if (!worksheet_data) {
                 continue;
             }
-            worksheet_data[worksheet_size] = '\0';
             parse_sheet_dimension_xml(worksheet_data, &workbook.sheets[i].approx_rows, &workbook.sheets[i].approx_cols);
             free(worksheet_data);
         }
@@ -3159,32 +3603,28 @@ int main(int argc, char* argv[]) {
     int shared_strings_index;
     if (mz_zip_reader_locate_file(&zip, "xl/sharedStrings.xml", &shared_strings_index)) {
         printf("Loading shared strings...\n");
-        size_t shared_strings_size = mz_zip_reader_get_file_size(&zip, shared_strings_index);
-        char* shared_strings_data = malloc(shared_strings_size + 1);
-
-        if (mz_zip_reader_extract_to_mem(&zip, shared_strings_index, shared_strings_data, shared_strings_size)) {
-            shared_strings_data[shared_strings_size] = '\0';
-            if (export_all_sheets) {
-                parse_shared_strings_generic(shared_strings_data, &shared_strings);
-            } else {
-                parse_shared_strings(shared_strings_data, &shared_strings);
-            }
-            printf("Loaded %d shared strings\n\n", shared_strings.count);
+        size_t shared_strings_size = 0;
+        char* shared_strings_data = extract_zip_entry_string(&zip, shared_strings_index, &shared_strings_size);
+        if (!shared_strings_data) {
+            fprintf(stderr, "Error: Could not extract sharedStrings.xml\n");
+            goto cleanup;
         }
-
-        free(shared_strings_data);
+        if (export_all_sheets) {
+            parse_shared_strings_generic(shared_strings_data, shared_strings_size, &shared_strings);
+        } else {
+            parse_shared_strings(shared_strings_data, &shared_strings);
+        }
+        printf("Loaded %d shared strings\n\n", shared_strings.count);
     }
 
     if (formatted_output) {
         int styles_index;
         if (mz_zip_reader_locate_file(&zip, "xl/styles.xml", &styles_index)) {
-            size_t styles_size = mz_zip_reader_get_file_size(&zip, styles_index);
-            char* styles_data = malloc(styles_size + 1);
-            if (mz_zip_reader_extract_to_mem(&zip, styles_index, styles_data, styles_size)) {
-                styles_data[styles_size] = '\0';
+            char* styles_data = extract_zip_entry_string(&zip, styles_index, NULL);
+            if (styles_data) {
                 parse_styles_xml(styles_data, &styles);
+                free(styles_data);
             }
-            free(styles_data);
         }
     }
 
@@ -3226,16 +3666,14 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
-        size_t worksheet_size = mz_zip_reader_get_file_size(&zip, worksheet_index);
-        char* worksheet_data = malloc(worksheet_size + 1);
-        if (!mz_zip_reader_extract_to_mem(&zip, worksheet_index, worksheet_data, worksheet_size)) {
+        size_t worksheet_size = 0;
+        char* worksheet_data = extract_zip_entry_string(&zip, worksheet_index, &worksheet_size);
+        if (!worksheet_data) {
             add_sheet_warning(sheet, "extract-failed", "Could not extract worksheet data");
             printf("Warning: Could not extract worksheet data for: %s - skipping\n\n", sheet->name);
-            free(worksheet_data);
             continue;
         }
 
-        worksheet_data[worksheet_size] = '\0';
         parse_sheet_dimension_xml(worksheet_data, &sheet->approx_rows, &sheet->approx_cols);
 
         HiddenColumns hidden_columns;
@@ -3245,10 +3683,10 @@ int main(int argc, char* argv[]) {
 
         if (export_all_sheets) {
             if (skip_hidden) {
-                parse_hidden_columns_xml(worksheet_data, &hidden_columns);
+                parse_hidden_columns_xml(worksheet_data, worksheet_size, &hidden_columns);
             }
             if (expand_merged_cells) {
-                parse_merge_regions_xml(worksheet_data, &merge_regions);
+                parse_merge_regions_xml(worksheet_data, worksheet_size, &merge_regions);
             }
         }
 
@@ -3305,7 +3743,7 @@ int main(int argc, char* argv[]) {
                           max_output_bytes > 0 ? &total_output_bytes : NULL);
 
         if (export_all_sheets) {
-            parse_worksheet_generic(worksheet_data, &shared_strings, &styles,
+            parse_worksheet_generic(worksheet_data, worksheet_size, &shared_strings, &styles,
                                     &hidden_columns, &merge_regions, start_row,
                                     formatted_output, skip_hidden, output);
         } else {
@@ -3318,7 +3756,7 @@ int main(int argc, char* argv[]) {
         bool output_limit_hit = filter_hit_output_limit(output);
         if (sheet->truncated) {
             global_warnings.truncated = true;
-            if (max_rows_per_sheet > 0 && sheet->emitted_rows >= max_rows_per_sheet) {
+            if (max_rows_per_sheet > 0 && !output_limit_hit && sheet->emitted_rows >= max_rows_per_sheet) {
                 add_sheet_warning(sheet, "max-rows-per-sheet", "Sheet output was truncated by --max-rows-per-sheet");
             }
             if (output_limit_hit) {
